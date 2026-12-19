@@ -30,8 +30,13 @@ Point your MCP client at:
 ```text
 http://127.0.0.1:8090/mcp
 ```
+Send the instance's client bearer token on every Streamable HTTP request:
+```text
+Authorization: Bearer <RUNECASH_MCP_HERMES_AUTH_TOKEN>
+```
+When `RUNECASH_MCP_AUTH_TOKEN` is configured, Streamable HTTP fails closed with `401 Unauthorized` on missing or invalid tokens (the `/health` endpoint remains reachable on loopback for Docker healthchecks). Keep the port published strictly on `127.0.0.1`.
 
-### Stdio via `docker exec`
+### Stdio via `docker exec` (unaffected by `RUNECASH_MCP_AUTH_TOKEN`)
 ```bash
 docker exec -i <compose-project>-runecash-mcp-hermes-1 \
   python -m runecash_mcp --transport stdio

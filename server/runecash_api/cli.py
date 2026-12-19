@@ -25,8 +25,12 @@ def _get_db_url(cli_url: str | None) -> str:
 
 def _cmd_export(args: argparse.Namespace) -> int:
     db_url = _get_db_url(args.database_url)
-    with psycopg.connect(to_psycopg_url(db_url), row_factory=dict_row) as conn:
-        snap = export_snapshot(conn, include_deleted=not args.exclude_deleted)
+    try:
+        with psycopg.connect(to_psycopg_url(db_url), row_factory=dict_row) as conn:
+            snap = export_snapshot(conn, include_deleted=not args.exclude_deleted)
+    except ApiError as err:
+        sys.stderr.write(json.dumps(err.to_envelope(), ensure_ascii=False) + "\n")
+        return 1
     encoded = json.dumps(snap, ensure_ascii=False, indent=2) + "\n"
     if args.output == "-":
         sys.stdout.write(encoded)

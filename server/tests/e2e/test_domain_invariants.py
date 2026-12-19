@@ -247,3 +247,223 @@ def test_per_currency_balances_and_analytics_summary(
     assert "total_minor" not in summary
     assert "grand_total" not in summary
     assert summary["by_currency"] == agg["expected_currency_summary"]["by_currency"]
+
+def test_transfer_pair_invariants_sync_patch_and_db_trigger(
+    proxy_client: httpx.Client,
+    api_client: httpx.Client,
+) -> None:
+    """Verify transfer pair invariants across /sync/push, PATCH /transactions, and DB trigger."""
+    acc_a = "019b3500-0000-7000-8000-000000008001"
+    acc_b = "019b3500-0000-7000-8000-000000008002"
+    for acc_id, name, cur in ((acc_a, "Acc A", "RUB"), (acc_b, "Acc B", "USD")):
+        r = api_client.post(
+            "/api/v1/accounts",
+            headers=auth_headers("hermes_rw"),
+            json={
+                "id": acc_id,
+                "name": name,
+                "currency": cur,
+                "opening_balance_minor": 100000,
+                "opening_balance_at": "2026-12-01T00:00:00.000Z",
+            },
+        )
+        assert r.status_code == 201
+
+    # 1. /sync/push with same-account transfer pair -> BOTH legs rejected, balance unchanged
+    g_same = "019b3500-0000-7000-8000-000000008100"
+    r_same = proxy_client.post(
+        "/api/v1/sync/push",
+        headers=auth_headers("mobile_sync", device_id="dev-transfer"),
+        json={
+            "protocol_version": 1,
+            "items": [
+                {
+                    "entity_type": "transaction",
+                    "entity": {
+                        "id": "019b3500-0000-7000-8000-000000008101",
+                        "account_id": acc_a,
+                        "category_id": None,
+                        "type": "transfer_out",
+                        "amount_minor": 50000,
+                        "occurred_at": "2026-12-19T10:00:00.000Z",
+                        "note": "Bad same-account out",
+                        "tags": [],
+                        "transfer_group_id": g_same,
+                        "status": "confirmed",
+                        "origin": "mobile",
+                        "updated_at": "2026-12-19T10:00:00.000Z",
+                        "deleted_at": None,
+                    },
+                },
+                {
+                    "entity_type": "transaction",
+                    "entity": {
+                        "id": "019b3500-0000-7000-8000-000000008102",
+                        "account_id": acc_a,
+                        "category_id": None,
+                        "type": "transfer_in",
+                        "amount_minor": 100000,
+                        "occurred_at": "2026-12-19T10:00:00.000Z",
+                        "note": "Bad same-account in",
+                        "tags": [],
+                        "transfer_group_id": g_same,
+                        "status": "confirmed",
+                        "origin": "mobile",
+                        "updated_at": "2026-12-19T10:00:00.000Z",
+                        "deleted_at": None,
+                    },
+                },
+            ],
+        },
+    )
+    assert r_same.status_code == 200
+    same_results = r_same.json()["results"]
+    assert [x["status"] for x in same_results] == ["rejected", "rejected"]
+    assert [x["reason_code"] for x in same_results] == ["invalid_transfer", "invalid_transfer"]
+
+    accs = {
+        a["id"]: a
+        for a in api_client.get("/api/v1/accounts", headers=auth_headers("analyst_ro")).json()[
+            "accounts"
+        ]
+    }
+    assert accs[acc_a]["confirmed_balance_minor"] == 100000
+
+    # 2. /sync/push with two transfer_in legs sharing a group -> BOTH rejected
+    g_dup = "019b3500-0000-7000-8000-000000008200"
+    r_dup = proxy_client.post(
+        "/api/v1/sync/push",
+        headers=auth_headers("mobile_sync", device_id="dev-transfer"),
+        json={
+            "protocol_version": 1,
+            "items": [
+                {
+                    "entity_type": "transaction",
+                    "entity": {
+                        "id": "019b3500-0000-7000-8000-000000008201",
+                        "account_id": acc_a,
+                        "category_id": None,
+                        "type": "transfer_in",
+                        "amount_minor": 1000,
+                        "occurred_at": "2026-12-19T10:01:00.000Z",
+                        "note": None,
+                        "tags": [],
+                        "transfer_group_id": g_dup,
+                        "status": "confirmed",
+                        "origin": "mobile",
+                        "updated_at": "2026-12-19T10:01:00.000Z",
+                        "deleted_at": None,
+                    },
+                },
+                {
+                    "entity_type": "transaction",
+                    "entity": {
+                        "id": "019b3500-0000-7000-8000-000000008202",
+                        "account_id": acc_b,
+                        "category_id": None,
+                        "type": "transfer_in",
+                        "amount_minor": 1000,
+                        "occurred_at": "2026-12-19T10:01:00.000Z",
+                        "note": None,
+                        "tags": [],
+                        "transfer_group_id": g_dup,
+                        "status": "confirmed",
+                        "origin": "mobile",
+                        "updated_at": "2026-12-19T10:01:00.000Z",
+                        "deleted_at": None,
+                    },
+                },
+            ],
+        },
+    )
+    assert r_dup.status_code == 200
+    dup_results = r_dup.json()["results"]
+    assert [x["status"] for x in dup_results] == ["rejected", "rejected"]
+    assert [x["reason_code"] for x in dup_results] == ["invalid_transfer", "invalid_transfer"]
+
+    # 3. Valid transfer pair A -> B, then PATCH attempts that break pair integrity
+    g_valid = "019b3500-0000-7000-8000-000000008300"
+    tr = api_client.post(
+        "/api/v1/transfers",
+        headers=auth_headers("hermes_rw"),
+        json={
+            "idempotency_key": g_valid,
+            "from_account_id": acc_a,
+            "to_account_id": acc_b,
+            "from_amount_minor": 9500,
+            "to_amount_minor": 100,
+            "occurred_at": "2026-12-19T10:05:00.000Z",
+            "note": "Valid FX",
+        },
+    )
+    assert tr.status_code == 201
+    out_id = tr.json()["transfer_out"]["id"]
+
+    # PATCH moving transfer_out onto acc_b (same as sibling transfer_in) -> 400 invalid_transfer
+    p_same = api_client.patch(
+        f"/api/v1/transactions/{out_id}",
+        headers=auth_headers("hermes_rw"),
+        json={"account_id": acc_b},
+    )
+    assert p_same.status_code == 400
+    assert p_same.json()["error"]["code"] == "invalid_transfer"
+
+    # PATCH flipping transfer_out type to transfer_in (duplicate type in group) -> 400 invalid_transfer
+    p_type = api_client.patch(
+        f"/api/v1/transactions/{out_id}",
+        headers=auth_headers("hermes_rw"),
+        json={"type": "transfer_in"},
+    )
+    assert p_type.status_code == 400
+    assert p_type.json()["error"]["code"] == "invalid_transfer"
+
+    # Cross-batch /sync/push adding a second transfer_in to g_valid -> rejected invalid_transfer
+    r_third = proxy_client.post(
+        "/api/v1/sync/push",
+        headers=auth_headers("mobile_sync", device_id="dev-transfer"),
+        json={
+            "protocol_version": 1,
+            "items": [
+                {
+                    "entity_type": "transaction",
+                    "entity": {
+                        "id": "019b3500-0000-7000-8000-000000008399",
+                        "account_id": acc_a,
+                        "category_id": None,
+                        "type": "transfer_in",
+                        "amount_minor": 500,
+                        "occurred_at": "2026-12-19T10:06:00.000Z",
+                        "note": None,
+                        "tags": [],
+                        "transfer_group_id": g_valid,
+                        "status": "confirmed",
+                        "origin": "mobile",
+                        "updated_at": "2026-12-19T10:06:00.000Z",
+                        "deleted_at": None,
+                    },
+                }
+            ],
+        },
+    )
+    assert r_third.status_code == 200
+    assert r_third.json()["results"][0]["status"] == "rejected"
+    assert r_third.json()["results"][0]["reason_code"] == "invalid_transfer"
+
+    # 4. Direct PostgreSQL trigger enforcement bypassing API
+    db_same = psql_exec(
+        f"UPDATE transactions SET account_id = '{acc_b}' WHERE id = '{out_id}';",
+        check=False,
+    )
+    assert db_same.returncode != 0
+    assert "invalid_transfer" in db_same.stderr
+
+    db_dup = psql_exec(
+        "INSERT INTO transactions (id, account_id, category_id, type, amount_minor, "
+        "occurred_at, tags, transfer_group_id, status, origin, updated_at, server_seq) "
+        f"VALUES ('019b3500-0000-7000-8000-000000008398', '{acc_a}', NULL, 'transfer_in', 100, "
+        f"'2026-12-19T10:06:00.000Z', '{{}}', '{g_valid}', 'confirmed', 'mobile', "
+        "'2026-12-19T10:06:00.000Z', nextval('runecash_server_seq'));",
+        check=False,
+    )
+    assert db_dup.returncode != 0
+    assert "invalid_transfer" in db_dup.stderr

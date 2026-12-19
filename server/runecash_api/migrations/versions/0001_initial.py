@@ -102,15 +102,16 @@ def upgrade() -> None:
                 END IF;
             END IF;
 
-            RETURN NEW;
+            RETURN NULL;
         END;
         $$ LANGUAGE plpgsql
         """
     )
     op.execute(
         """
-        CREATE TRIGGER trg_categories_invariants
-        BEFORE INSERT OR UPDATE ON categories
+        CREATE CONSTRAINT TRIGGER trg_categories_invariants
+        AFTER INSERT OR UPDATE ON categories
+        DEFERRABLE INITIALLY IMMEDIATE
         FOR EACH ROW
         EXECUTE FUNCTION enforce_category_invariants()
         """
@@ -179,6 +180,50 @@ def upgrade() -> None:
         """
     )
 
+    # Enforce transfer pair-level invariants per transfer_group_id:
+    # at most one transfer_out leg, at most one transfer_in leg, and distinct accounts.
+    # Cross-batch pair completeness (a lone transfer leg awaiting its counterpart in a
+    # later sync batch) remains a documented client-side responsibility.
+    op.execute(
+        """
+        CREATE OR REPLACE FUNCTION enforce_transaction_transfer_invariants()
+        RETURNS TRIGGER AS $$
+        BEGIN
+            IF NEW.transfer_group_id IS NOT NULL THEN
+                IF EXISTS (
+                    SELECT 1 FROM transactions
+                    WHERE transfer_group_id = NEW.transfer_group_id
+                      AND id <> NEW.id
+                      AND type = NEW.type
+                ) THEN
+                    RAISE EXCEPTION 'invalid_transfer: transfer_group_id already has a % leg', NEW.type
+                        USING ERRCODE = '23514';
+                END IF;
+
+                IF EXISTS (
+                    SELECT 1 FROM transactions
+                    WHERE transfer_group_id = NEW.transfer_group_id
+                      AND id <> NEW.id
+                      AND account_id = NEW.account_id
+                ) THEN
+                    RAISE EXCEPTION 'invalid_transfer: transfer legs must use distinct accounts'
+                        USING ERRCODE = '23514';
+                END IF;
+            END IF;
+            RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql
+        """
+    )
+    op.execute(
+        """
+        CREATE TRIGGER trg_transactions_transfer_invariants
+        BEFORE INSERT OR UPDATE ON transactions
+        FOR EACH ROW
+        EXECUTE FUNCTION enforce_transaction_transfer_invariants()
+        """
+    )
+
     op.execute(
         """
         CREATE TABLE audit_log (
@@ -224,6 +269,8 @@ def downgrade() -> None:
     op.execute("DROP FUNCTION IF EXISTS enforce_audit_log_append_only()")
     op.execute("DROP TABLE IF EXISTS audit_log")
 
+    op.execute("DROP TRIGGER IF EXISTS trg_transactions_transfer_invariants ON transactions")
+    op.execute("DROP FUNCTION IF EXISTS enforce_transaction_transfer_invariants()")
     op.execute("DROP TRIGGER IF EXISTS trg_transactions_origin_immutable ON transactions")
     op.execute("DROP FUNCTION IF EXISTS enforce_transaction_origin_immutable()")
     op.execute("DROP TABLE IF EXISTS transactions")

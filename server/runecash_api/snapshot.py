@@ -6,7 +6,9 @@ from collections import defaultdict
 from typing import Any
 
 from psycopg import Connection
+from psycopg import Error as PgError
 
+from runecash_api.db import acquire_write_lock, translate_pg_error
 from runecash_api.domain import (
     check_category_kind_compatible,
     format_utc_ms,
@@ -29,29 +31,66 @@ def export_snapshot(
     include_deleted: bool = True,
     source: str = "runecash_api_cli",
 ) -> dict[str, Any]:
-    """Export a deterministic canonical runecash_snapshot.json v1 payload."""
+    """Export a snapshot-consistent deterministic canonical runecash_snapshot.json v1 payload."""
     where_clause = "" if include_deleted else "WHERE deleted_at IS NULL"
 
-    acc_rows = conn.execute(
-        f"SELECT * FROM accounts {where_clause} ORDER BY id ASC"
-    ).fetchall()
-    cat_rows = conn.execute(
-        f"""
-        SELECT * FROM categories {where_clause}
-        ORDER BY (parent_id IS NOT NULL) ASC, parent_id ASC NULLS FIRST, id ASC
-        """
-    ).fetchall()
-    tx_rows = conn.execute(
-        f"SELECT * FROM transactions {where_clause} ORDER BY occurred_at ASC, id ASC"
-    ).fetchall()
+    # Read all three tables from a single REPEATABLE READ snapshot so concurrent
+    # pushes/writes can never produce dangling foreign keys.
+    with conn.transaction():
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+
+        acc_rows = conn.execute(
+            f"SELECT * FROM accounts {where_clause} ORDER BY id ASC"
+        ).fetchall()
+        cat_rows = conn.execute(
+            f"""
+            SELECT * FROM categories {where_clause}
+            ORDER BY (parent_id IS NOT NULL) ASC, parent_id ASC NULLS FIRST, id ASC
+            """
+        ).fetchall()
+        tx_rows = conn.execute(
+            f"SELECT * FROM transactions {where_clause} ORDER BY occurred_at ASC, id ASC"
+        ).fetchall()
+
+    accounts = [serialize_account_row(r) for r in acc_rows]
+    categories = [serialize_category_row(r) for r in cat_rows]
+    transactions = [serialize_transaction_row(r) for r in tx_rows]
+
+    # When --exclude-deleted is used, refuse to emit an un-importable snapshot if active
+    # rows still reference soft-deleted accounts or categories.
+    if not include_deleted:
+        acc_ids = {a["id"] for a in accounts}
+        cat_ids = {c["id"] for c in categories}
+        dangling_cats = [
+            c["id"] for c in categories if c["parent_id"] is not None and c["parent_id"] not in cat_ids
+        ]
+        dangling_tx_acc = [t["id"] for t in transactions if t["account_id"] not in acc_ids]
+        dangling_tx_cat = [
+            t["id"]
+            for t in transactions
+            if t["category_id"] is not None and t["category_id"] not in cat_ids
+        ]
+        if dangling_cats or dangling_tx_acc or dangling_tx_cat:
+            raise ApiError(
+                "deleted_dependency_referenced",
+                "Cannot export with --exclude-deleted because active entities reference "
+                "soft-deleted accounts or categories; run a full export without --exclude-deleted "
+                "to produce a restorable backup.",
+                status_code=400,
+                details={
+                    "dangling_child_categories": len(dangling_cats),
+                    "dangling_transaction_accounts": len(dangling_tx_acc),
+                    "dangling_transaction_categories": len(dangling_tx_cat),
+                },
+            )
 
     return {
         "schema_version": 1,
         "exported_at": format_utc_ms(now_utc_ms()),
         "source": source,
-        "accounts": [serialize_account_row(r) for r in acc_rows],
-        "categories": [serialize_category_row(r) for r in cat_rows],
-        "transactions": [serialize_transaction_row(r) for r in tx_rows],
+        "accounts": accounts,
+        "categories": categories,
+        "transactions": transactions,
     }
 
 
@@ -151,17 +190,26 @@ def _validate_snapshot_strict(
             "id": str(r["id"]),
             "parent_id": str(r["parent_id"]) if r["parent_id"] is not None else None,
             "kind": str(r["kind"]),
+            "updated_at": format_utc_ms(r["updated_at"]),
             "deleted_at": format_utc_ms(r["deleted_at"]),
         }
-        for r in conn.execute("SELECT id, parent_id, kind, deleted_at FROM categories").fetchall()
+        for r in conn.execute(
+            "SELECT id, parent_id, kind, updated_at, deleted_at FROM categories"
+        ).fetchall()
     }
 
     combined_acc_ids = existing_acc_ids | seen_acc_ids
-    combined_cats = {**existing_cats, **cat_by_id}
+    # Compute effective post-LWW category map so validation checks the true final tree
+    combined_cats: dict[str, dict[str, Any]] = dict(existing_cats)
+    for cid, incoming_cat in cat_by_id.items():
+        prev = existing_cats.get(cid)
+        if prev is None or incoming_cat["updated_at"] > prev["updated_at"]:
+            combined_cats[cid] = incoming_cat
 
-    # Check 2-level category invariants across combined snapshot + existing store
+    # Check 2-level category invariants across effective final category tree
     for idx, cat in enumerate(categories):
-        pid = cat["parent_id"]
+        effective = combined_cats[cat["id"]]
+        pid = effective["parent_id"]
         if pid is not None:
             parent = combined_cats.get(pid)
             if parent is None:
@@ -176,7 +224,6 @@ def _validate_snapshot_strict(
                     f"categories[{idx}] ({cat['id']}) exceeds max category depth 2",
                     details={"array": "categories", "index": idx, "entity_id": cat["id"]},
                 )
-            # Check if an existing root with active children is being reparented
             prev = existing_cats.get(cat["id"])
             if prev is not None and prev["parent_id"] is None:
                 has_active_child = any(
@@ -189,7 +236,7 @@ def _validate_snapshot_strict(
                         f"categories[{idx}] ({cat['id']}) has active children and cannot become Level 2",
                         details={"array": "categories", "index": idx, "entity_id": cat["id"]},
                     )
-            check_category_kind_compatible(parent["kind"], cat["kind"])
+            check_category_kind_compatible(parent["kind"], effective["kind"])
 
     # Check transaction foreign keys and transfer pair integrity
     is_migration_snapshot = payload.get("source") == "mk_to_runecash"
@@ -238,30 +285,60 @@ def _validate_snapshot_strict(
 
 
 def import_snapshot(conn: Connection[Any], payload: Any) -> dict[str, int]:
-    """Validate and apply a snapshot atomically inside a single transaction."""
+    """Validate and apply a snapshot atomically inside a single serialized transaction."""
     with conn.transaction():
+        # Serialize with concurrent API/Sync writers so server_seq commits monotonically
+        # and LWW reads never race against concurrent updates.
+        acquire_write_lock(conn)
+
         accounts, categories, transactions = _validate_snapshot_strict(conn, payload)
 
         root_cats = [c for c in categories if c["parent_id"] is None]
         child_cats = [c for c in categories if c["parent_id"] is not None]
 
-        ordered: list[tuple[str, dict[str, Any]]] = (
-            [("account", a) for a in accounts]
-            + [("category", c) for c in root_cats]
-            + [("category", c) for c in child_cats]
-            + [("transaction", t) for t in transactions]
-        )
-
         counts = {"applied": 0, "noop": 0, "superseded": 0}
-        for etype, entity in ordered:
+        meta = {"source": payload.get("source") or "snapshot_cli"}
+
+        for acc in accounts:
             res = apply_single_entity(
                 conn,
-                entity_type=etype,
-                raw_entity=entity,
+                entity_type="account",
+                raw_entity=acc,
                 actor="cli_import",
-                metadata_extra={"source": payload.get("source") or "snapshot_cli"},
+                metadata_extra=meta,
             )
-            status = res["status"]
-            counts[status] = counts.get(status, 0) + 1
+            counts[res["status"]] = counts.get(res["status"], 0) + 1
+
+        # Defer the category invariant constraint trigger across the category batch so valid
+        # multi-category transitions (e.g., narrowing a parent's kind while moving its child
+        # to another parent in the same snapshot) validate against the final tree state.
+        conn.execute("SET CONSTRAINTS trg_categories_invariants DEFERRED")
+        for cat in [*root_cats, *child_cats]:
+            res = apply_single_entity(
+                conn,
+                entity_type="category",
+                raw_entity=cat,
+                actor="cli_import",
+                metadata_extra=meta,
+                defer_category_db_check=True,
+            )
+            counts[res["status"]] = counts.get(res["status"], 0) + 1
+        try:
+            conn.execute("SET CONSTRAINTS trg_categories_invariants IMMEDIATE")
+        except PgError as exc:
+            translated = translate_pg_error(exc)
+            if translated is not None:
+                raise translated from exc
+            raise
+
+        for tx in transactions:
+            res = apply_single_entity(
+                conn,
+                entity_type="transaction",
+                raw_entity=tx,
+                actor="cli_import",
+                metadata_extra=meta,
+            )
+            counts[res["status"]] = counts.get(res["status"], 0) + 1
 
         return counts

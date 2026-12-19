@@ -1,4 +1,4 @@
-"""PostgreSQL connection pool, Alembic auto-migration, and DB error translation."""
+"""PostgreSQL connection pool, Alembic auto-migration, write serialization, and error translation."""
 
 from __future__ import annotations
 
@@ -18,6 +18,10 @@ from runecash_api.errors import ApiError
 
 _POOL: ConnectionPool[Any] | None = None
 SERVER_ROOT = Path(__file__).resolve().parent.parent
+
+# Transaction-scoped advisory lock key ensuring monotonic server_seq commit order
+# and serializing concurrent LWW writers (API, Sync Push, CLI Snapshot Import).
+RUNECASH_WRITE_LOCK_KEY = 7283947123
 
 
 def to_sqlalchemy_url(database_url: str) -> str:
@@ -75,6 +79,11 @@ def get_conn() -> Iterator[Connection[Any]]:
         yield conn
 
 
+def acquire_write_lock(conn: Connection[Any]) -> None:
+    """Serialize mutations at the outer transaction boundary so server_seq commits in order."""
+    conn.execute("SELECT pg_advisory_xact_lock(%s)", (RUNECASH_WRITE_LOCK_KEY,))
+
+
 def get_schema_version(conn: Connection[Any]) -> str:
     row = conn.execute("SELECT version_num FROM alembic_version LIMIT 1").fetchone()
     if row and row["version_num"]:
@@ -83,6 +92,7 @@ def get_schema_version(conn: Connection[Any]) -> str:
 
 
 def next_server_seq(conn: Connection[Any]) -> int:
+    acquire_write_lock(conn)
     row = conn.execute("SELECT nextval('runecash_server_seq') AS seq").fetchone()
     assert row is not None
     return int(row["seq"])
@@ -97,6 +107,7 @@ def translate_pg_error(exc: Exception) -> ApiError | None:
         "category_has_active_children",
         "category_kind_mismatch",
         "origin_immutable",
+        "invalid_transfer",
     ):
         if code in msg:
             status = 403 if code == "origin_immutable" else 400
@@ -119,6 +130,8 @@ def translate_pg_error(exc: Exception) -> ApiError | None:
         if "transfer" in constraint:
             return ApiError("invalid_transfer", "Transfer constraint violated", status_code=400)
         if "self_parent" in constraint:
-            return ApiError("category_self_parent", "Category cannot be its own parent", status_code=400)
+            return ApiError(
+                "category_self_parent", "Category cannot be its own parent", status_code=400
+            )
         return ApiError("invalid_field", "Database check constraint violated", status_code=400)
     return None

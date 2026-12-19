@@ -29,6 +29,11 @@ TOKENS = {
     "analyst_ro": "e2e-analyst-ro-token",
 }
 
+MCP_AUTH_TOKENS = {
+    "hermes_rw": "e2e-hermes-mcp-auth-token",
+    "analyst_ro": "e2e-analyst-mcp-auth-token",
+}
+
 
 def compose_cmd(*args: str) -> list[str]:
     return [
@@ -96,6 +101,13 @@ def auth_headers(token_alias: str, *, device_id: str | None = None) -> dict[str,
     if device_id is not None:
         headers["X-Device-Id"] = device_id
     return headers
+
+
+def mcp_http_client(token_alias: str) -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        headers={"Authorization": f"Bearer {MCP_AUTH_TOKENS[token_alias]}"},
+        timeout=15.0,
+    )
 
 
 @pytest.fixture(scope="session", autouse=True)

@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, Request, Response
 from runecash_api.audit import write_audit_log
 from runecash_api.auth import require_agent_read, require_agent_write
 from runecash_api.config import TokenRecord
-from runecash_api.db import get_conn, next_server_seq
+from runecash_api.db import acquire_write_lock, get_conn, next_server_seq
 from runecash_api.domain import (
     ensure_monotonic_updated_at,
     format_utc_ms,
@@ -129,6 +129,7 @@ async def create_account(
     canonical = validate_account_payload(candidate)
 
     with get_conn() as conn, conn.transaction():
+        acquire_write_lock(conn)
         existing = conn.execute(
             "SELECT * FROM accounts WHERE id = %s", (canonical["id"],)
         ).fetchone()
@@ -201,6 +202,7 @@ async def update_account(
         raise ApiError("invalid_field", "Request body must be a JSON object")
 
     with get_conn() as conn, conn.transaction():
+        acquire_write_lock(conn)
         row = conn.execute(
             "SELECT * FROM accounts WHERE id = %s AND deleted_at IS NULL",
             (account_id,),
@@ -266,6 +268,7 @@ def delete_account(
 ) -> dict[str, Any]:
     validate_uuidv7(account_id, "account_id")
     with get_conn() as conn, conn.transaction():
+        acquire_write_lock(conn)
         row = conn.execute(
             "SELECT * FROM accounts WHERE id = %s AND deleted_at IS NULL",
             (account_id,),

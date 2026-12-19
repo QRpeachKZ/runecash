@@ -274,3 +274,304 @@ def test_sync_auth_headers_and_limits(proxy_client: httpx.Client) -> None:
     )
     assert r_lim.status_code == 400
     assert r_lim.json()["error"]["code"] == "invalid_limit"
+
+def test_pull_dependency_closure_after_account_and_category_rename(
+    proxy_client: httpx.Client,
+    api_client: httpx.Client,
+) -> None:
+    """BUG_0002 & BUG_0003: paginated pull stays self-contained after account/category edits."""
+    acc_id = "019b3500-0000-7000-8000-000000005001"
+    root_cat_id = "019b3500-0000-7000-8000-000000005002"
+    child_cat_id = "019b3500-0000-7000-8000-000000005003"
+    tx_ids = [
+        "019b3500-0000-7000-8000-000000005011",
+        "019b3500-0000-7000-8000-000000005012",
+        "019b3500-0000-7000-8000-000000005013",
+    ]
+
+    assert (
+        api_client.post(
+            "/api/v1/accounts",
+            headers=auth_headers("hermes_rw"),
+            json={"id": acc_id, "name": "Original Acc", "currency": "RUB"},
+        ).status_code
+        == 201
+    )
+    assert (
+        api_client.post(
+            "/api/v1/categories",
+            headers=auth_headers("hermes_rw"),
+            json={"id": root_cat_id, "parent_id": None, "name": "Food", "kind": "expense"},
+        ).status_code
+        == 201
+    )
+    assert (
+        api_client.post(
+            "/api/v1/categories",
+            headers=auth_headers("hermes_rw"),
+            json={
+                "id": child_cat_id,
+                "parent_id": root_cat_id,
+                "name": "Coffee",
+                "kind": "expense",
+            },
+        ).status_code
+        == 201
+    )
+    for idx, tid in enumerate(tx_ids, start=1):
+        assert (
+            api_client.post(
+                "/api/v1/transactions",
+                headers=auth_headers("hermes_rw"),
+                json={
+                    "idempotency_key": tid,
+                    "account_id": acc_id,
+                    "category_id": child_cat_id,
+                    "type": "expense",
+                    "amount_minor": 1000 * idx,
+                    "occurred_at": f"2026-12-19T10:0{idx}:00.000Z",
+                    "note": f"Tx {idx}",
+                },
+            ).status_code
+            == 201
+        )
+
+    # Rename account and root category so their server_seq moves AFTER all 3 transactions
+    assert (
+        api_client.patch(
+            f"/api/v1/accounts/{acc_id}",
+            headers=auth_headers("hermes_rw"),
+            json={"name": "Renamed Acc"},
+        ).status_code
+        == 200
+    )
+    assert (
+        api_client.patch(
+            f"/api/v1/categories/{root_cat_id}",
+            headers=auth_headers("hermes_rw"),
+            json={"name": "Food & Drink"},
+        ).status_code
+        == 200
+    )
+
+    # Pull from since_seq=0 with small page limit=2 and verify every page is FK-complete
+    # and advancing since_seq=next_seq delivers every single entity without gaps.
+    seen_accounts: set[str] = set()
+    seen_categories: set[str] = set()
+    seen_transactions: set[str] = set()
+    cursor = 0
+    pages = 0
+    while True:
+        pages += 1
+        assert pages <= 20, "Pull pagination did not terminate"
+        resp = proxy_client.get(
+            "/api/v1/sync/pull",
+            headers=auth_headers("mobile_sync", device_id="fresh-phone"),
+            params={"since_seq": cursor, "limit": 2},
+        )
+        assert resp.status_code == 200
+        page = resp.json()
+        changes = page["changes"]
+        # Ordered by server_seq ASC
+        seqs = [c["server_seq"] for c in changes]
+        assert seqs == sorted(seqs)
+
+        # Simulate client topological apply per page: accounts -> roots -> children -> transactions
+        for c in changes:
+            if c["entity_type"] == "account":
+                seen_accounts.add(c["entity"]["id"])
+        for c in changes:
+            if c["entity_type"] == "category" and c["entity"]["parent_id"] is None:
+                seen_categories.add(c["entity"]["id"])
+        for c in changes:
+            if c["entity_type"] == "category" and c["entity"]["parent_id"] is not None:
+                assert c["entity"]["parent_id"] in seen_categories
+                seen_categories.add(c["entity"]["id"])
+        for c in changes:
+            if c["entity_type"] == "transaction":
+                assert c["entity"]["account_id"] in seen_accounts
+                if c["entity"]["category_id"] is not None:
+                    assert c["entity"]["category_id"] in seen_categories
+                seen_transactions.add(c["entity"]["id"])
+
+        assert page["next_seq"] > cursor or not changes
+        cursor = page["next_seq"]
+        if not page["has_more"]:
+            break
+
+    assert seen_accounts == {acc_id}
+    assert seen_categories == {root_cat_id, child_cat_id}
+    assert seen_transactions == set(tx_ids)
+
+
+def test_concurrent_write_serialization_prevents_stale_lww_overwrite(
+    proxy_client: httpx.Client,
+    api_client: httpx.Client,
+) -> None:
+    """BUG_0001 & BUG_0004: advisory write lock + FOR UPDATE prevent stale LWW overwrites."""
+    import subprocess
+    import threading
+    import time
+
+    from tests.e2e.conftest import PROXY_URL, compose_cmd
+
+    acc_id = "019b3500-0000-7000-8000-000000005101"
+    tx_id = "019b3500-0000-7000-8000-000000005102"
+    _seed_server_state(
+        proxy_client,
+        {
+            "accounts": [
+                {
+                    "id": acc_id,
+                    "name": "Race Acc",
+                    "currency": "RUB",
+                    "opening_balance_minor": 0,
+                    "opening_balance_at": "2026-12-01T00:00:00.000Z",
+                    "archived_at": None,
+                    "updated_at": "2026-12-19T10:00:00.000Z",
+                    "deleted_at": None,
+                }
+            ],
+            "transactions": [
+                {
+                    "id": tx_id,
+                    "account_id": acc_id,
+                    "category_id": None,
+                    "type": "expense",
+                    "amount_minor": 1000,
+                    "occurred_at": "2026-12-19T10:00:00.000Z",
+                    "note": "Initial 10:00",
+                    "tags": [],
+                    "transfer_group_id": None,
+                    "status": "confirmed",
+                    "origin": "mobile",
+                    "updated_at": "2026-12-19T10:00:00.000Z",
+                    "deleted_at": None,
+                }
+            ],
+        },
+    )
+
+    # Start an interactive psql session simulating an in-flight writer holding the
+    # advisory write lock with an uncommitted newer 10:20 version of tx_id.
+    bg_writer = subprocess.Popen(
+        compose_cmd(
+            "exec",
+            "-T",
+            "runecash-db",
+            "psql",
+            "-U",
+            "runecash_e2e",
+            "-d",
+            "runecash_e2e",
+            "-q",
+            "-t",
+            "-A",
+            "-v",
+            "ON_ERROR_STOP=1",
+        ),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+    assert bg_writer.stdin is not None and bg_writer.stdout is not None and bg_writer.stderr is not None
+
+    push_outcome: dict[str, object] = {}
+
+    def _run_stale_push() -> None:
+        with httpx.Client(base_url=PROXY_URL, timeout=15.0) as thread_client:
+            resp = thread_client.post(
+                "/api/v1/sync/push",
+                headers=auth_headers("mobile_sync", device_id="race-phone"),
+                json={
+                    "protocol_version": 1,
+                    "items": [
+                        {
+                            "entity_type": "transaction",
+                            "entity": {
+                                "id": tx_id,
+                                "account_id": acc_id,
+                                "category_id": None,
+                                "type": "expense",
+                                "amount_minor": 1000,
+                                "occurred_at": "2026-12-19T10:00:00.000Z",
+                                "note": "Stale 10:15",
+                                "tags": [],
+                                "transfer_group_id": None,
+                                "status": "confirmed",
+                                "origin": "mobile",
+                                "updated_at": "2026-12-19T10:15:00.000Z",
+                                "deleted_at": None,
+                            },
+                        }
+                    ],
+                },
+            )
+            push_outcome["status_code"] = resp.status_code
+            push_outcome["body"] = resp.json()
+
+    t = threading.Thread(target=_run_stale_push)
+    try:
+        bg_writer.stdin.write(
+            "BEGIN;\n"
+            "SELECT pg_advisory_xact_lock(7283947123);\n"
+            f"UPDATE transactions SET note = 'Newer 10:20', "
+            f"updated_at = '2026-12-19T10:20:00.000Z', "
+            f"server_seq = nextval('runecash_server_seq') WHERE id = '{tx_id}';\n"
+            "SELECT 'LOCKED';\n"
+        )
+        bg_writer.stdin.flush()
+
+        # Deterministically wait until psql confirms it holds the advisory lock + updated row
+        line = ""
+        while line != "LOCKED":
+            raw = bg_writer.stdout.readline()
+            assert raw != "", f"psql exited early: {bg_writer.stderr.read()}"
+            line = raw.strip()
+
+        t.start()
+        # Let /sync/push enter PostgreSQL and block on pg_advisory_xact_lock
+        time.sleep(0.3)
+        assert t.is_alive(), "Expected /sync/push to block while advisory write lock is held"
+
+        bg_writer.stdin.write("COMMIT;\n\\q\n")
+        bg_writer.stdin.flush()
+        bg_writer.stdin.close()
+        rc = bg_writer.wait(timeout=15)
+        err = bg_writer.stderr.read()
+        assert rc == 0, err
+    finally:
+        if bg_writer.poll() is None:
+            bg_writer.kill()
+            bg_writer.wait(timeout=5)
+        if t.is_alive():
+            t.join(timeout=15)
+
+    assert push_outcome["status_code"] == 200
+    body = push_outcome["body"]
+    assert isinstance(body, dict)
+    res = body["results"][0]
+    assert res["status"] == "superseded"
+    assert res["reason_code"] == "server_newer"
+
+    # Server retained 'Newer 10:20' and audit_log captured the true superseded conflict
+    txs = api_client.get("/api/v1/transactions", headers=auth_headers("analyst_ro")).json()[
+        "transactions"
+    ]
+    assert txs[0]["note"] == "Newer 10:20"
+    conflicts = [a for a in fetch_audit_rows(tx_id) if a["action"] == "conflict_superseded"]
+    assert len(conflicts) == 1
+    assert conflicts[0]["before"]["note"] == "Stale 10:15"
+    assert conflicts[0]["after"]["note"] == "Newer 10:20"
+
+    # Pull from since_seq=0 observes the committed 'Newer 10:20' row with no missing seqs
+    pull = proxy_client.get(
+        "/api/v1/sync/pull",
+        headers=auth_headers("mobile_sync", device_id="race-phone"),
+        params={"since_seq": 0, "limit": 50},
+    )
+    assert pull.status_code == 200
+    pulled_tx = next(c["entity"] for c in pull.json()["changes"] if c["entity"]["id"] == tx_id)
+    assert pulled_tx["note"] == "Newer 10:20"

@@ -24,6 +24,7 @@ class McpConfig:
     permissions: Permissions
     host: str = "0.0.0.0"
     port: int = 8090
+    auth_token: str | None = None
 
 
 def load_mcp_config() -> McpConfig:
@@ -63,6 +64,16 @@ def load_mcp_config() -> McpConfig:
             f"Invalid RUNECASH_MCP_PORT={raw_port!r}: must be an integer 1..65535"
         ) from exc
 
+    raw_auth = os.environ.get("RUNECASH_MCP_AUTH_TOKEN")
+    auth_token: str | None = None
+    if raw_auth is not None and raw_auth != "":
+        stripped = raw_auth.strip()
+        if not stripped:
+            raise McpConfigError(
+                "RUNECASH_MCP_AUTH_TOKEN cannot be whitespace-only when set"
+            )
+        auth_token = stripped
+
     return McpConfig(
         origin=origin,
         api_token=api_token,
@@ -70,4 +81,5 @@ def load_mcp_config() -> McpConfig:
         permissions=permissions,
         host=host,
         port=port,
+        auth_token=auth_token,
     )

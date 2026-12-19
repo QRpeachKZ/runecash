@@ -2,15 +2,71 @@
 
 from __future__ import annotations
 
+import hmac
 from typing import Any, Literal
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
 from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from runecash_mcp.client import RuneCashApiClient
 from runecash_mcp.config import McpConfig
+
+
+class _McpBearerAuthMiddleware:
+    """Pure ASGI constant-time Bearer token guard for Streamable HTTP MCP routes.
+
+    Protects `/mcp` and all non-`/health` HTTP routes without buffering SSE streams.
+    `/health` stays accessible on loopback for local container healthchecks.
+    """
+
+    def __init__(self, app: ASGIApp, expected_token: str) -> None:
+        self._app = app
+        self._expected_bytes = expected_token.encode("utf-8")
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope.get("path") == "/health":
+            await self._app(scope, receive, send)
+            return
+
+        auth_value: bytes | None = None
+        for name, value in scope.get("headers", ()):
+            if name.lower() == b"authorization":
+                auth_value = value
+                break
+
+        authorized = False
+        if auth_value is not None and auth_value.startswith(b"Bearer "):
+            candidate = auth_value[len(b"Bearer ") :].strip()
+            if candidate and hmac.compare_digest(candidate, self._expected_bytes):
+                authorized = True
+
+        if not authorized:
+            resp = JSONResponse(
+                status_code=401,
+                content={
+                    "error": {
+                        "code": "unauthorized",
+                        "message": "Missing or invalid MCP bearer token",
+                    }
+                },
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+            await resp(scope, receive, send)
+            return
+
+        await self._app(scope, receive, send)
+
+
+def build_streamable_http_app(config: McpConfig, client: RuneCashApiClient) -> ASGIApp:
+    """Build the Streamable HTTP ASGI app, guarded by bearer auth when configured."""
+    mcp = build_mcp_server(config, client)
+    app: ASGIApp = mcp.streamable_http_app()
+    if config.auth_token is not None:
+        return _McpBearerAuthMiddleware(app, config.auth_token)
+    return app
 
 
 def build_mcp_server(config: McpConfig, client: RuneCashApiClient) -> FastMCP:

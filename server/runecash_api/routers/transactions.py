@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from runecash_api.audit import write_audit_log
 from runecash_api.auth import require_agent_read, require_agent_write
 from runecash_api.config import TokenRecord
-from runecash_api.db import get_conn, next_server_seq
+from runecash_api.db import acquire_write_lock, get_conn, next_server_seq
 from runecash_api.domain import (
     TX_STATUSES,
     ensure_monotonic_updated_at,
@@ -207,6 +207,7 @@ async def create_transaction(
     canonical = validate_transaction_payload(candidate)
 
     with get_conn() as conn, conn.transaction():
+        acquire_write_lock(conn)
         existing_row = conn.execute(
             "SELECT * FROM transactions WHERE id = %s", (tx_id,)
         ).fetchone()
@@ -290,7 +291,10 @@ async def update_transaction(
     if not isinstance(body, dict):
         raise ApiError("invalid_field", "Request body must be a JSON object")
 
+    _check_origin_not_spoofed(body, auth.origin)
+
     with get_conn() as conn, conn.transaction():
+        acquire_write_lock(conn)
         row = conn.execute(
             "SELECT * FROM transactions WHERE id = %s AND deleted_at IS NULL",
             (tx_id,),
@@ -377,6 +381,7 @@ def delete_transaction(
 ) -> dict[str, Any]:
     validate_uuidv7(tx_id, "tx_id")
     with get_conn() as conn, conn.transaction():
+        acquire_write_lock(conn)
         row = conn.execute(
             "SELECT * FROM transactions WHERE id = %s AND deleted_at IS NULL",
             (tx_id,),
@@ -463,6 +468,7 @@ async def create_transfer(
         raise ApiError("invalid_field", "Field 'status' must be 'confirmed' or 'draft'")
 
     with get_conn() as conn, conn.transaction():
+        acquire_write_lock(conn)
         existing_legs = conn.execute(
             "SELECT * FROM transactions WHERE transfer_group_id = %s ORDER BY type ASC",
             (transfer_group_id,),

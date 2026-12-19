@@ -8,7 +8,7 @@ from psycopg import Connection
 from psycopg import Error as PgError
 
 from runecash_api.audit import write_audit_log
-from runecash_api.db import next_server_seq, translate_pg_error
+from runecash_api.db import acquire_write_lock, next_server_seq, translate_pg_error
 from runecash_api.domain import (
     check_category_kind_compatible,
     serialize_account_row,
@@ -40,20 +40,31 @@ def _topo_tier(item: Any) -> int:
 
 
 def _fetch_existing(
-    conn: Connection[Any], entity_type: str, entity_id: str
+    conn: Connection[Any],
+    entity_type: str,
+    entity_id: str,
+    *,
+    for_update: bool = False,
 ) -> tuple[dict[str, Any], int] | None:
+    lock_clause = " FOR UPDATE" if for_update else ""
     if entity_type == "account":
-        row = conn.execute("SELECT * FROM accounts WHERE id = %s", (entity_id,)).fetchone()
+        row = conn.execute(
+            f"SELECT * FROM accounts WHERE id = %s{lock_clause}", (entity_id,)
+        ).fetchone()
         if row is None:
             return None
         return serialize_account_row(row), int(row["server_seq"])
     if entity_type == "category":
-        row = conn.execute("SELECT * FROM categories WHERE id = %s", (entity_id,)).fetchone()
+        row = conn.execute(
+            f"SELECT * FROM categories WHERE id = %s{lock_clause}", (entity_id,)
+        ).fetchone()
         if row is None:
             return None
         return serialize_category_row(row), int(row["server_seq"])
     if entity_type == "transaction":
-        row = conn.execute("SELECT * FROM transactions WHERE id = %s", (entity_id,)).fetchone()
+        row = conn.execute(
+            f"SELECT * FROM transactions WHERE id = %s{lock_clause}", (entity_id,)
+        ).fetchone()
         if row is None:
             return None
         return serialize_transaction_row(row), int(row["server_seq"])
@@ -93,7 +104,8 @@ def _validate_category_db_invariants(
         check_category_kind_compatible(str(parent["kind"]), entity["kind"])
     elif existing is not None and entity["kind"] != "both" and entity["kind"] != existing["kind"]:
         bad_child = conn.execute(
-            "SELECT kind FROM categories WHERE parent_id = %s AND deleted_at IS NULL AND kind <> %s LIMIT 1",
+            "SELECT kind FROM categories "
+            "WHERE parent_id = %s AND deleted_at IS NULL AND kind <> %s LIMIT 1",
             (entity["id"], entity["kind"]),
         ).fetchone()
         if bad_child is not None:
@@ -121,6 +133,25 @@ def _validate_transaction_db_invariants(conn: Connection[Any], entity: dict[str,
                 "foreign_key_missing",
                 f"Referenced category '{entity['category_id']}' does not exist",
             )
+    if entity["transfer_group_id"] is not None:
+        siblings = conn.execute(
+            "SELECT id, account_id, type FROM transactions "
+            "WHERE transfer_group_id = %s AND id <> %s",
+            (entity["transfer_group_id"], entity["id"]),
+        ).fetchall()
+        for sibling in siblings:
+            if str(sibling["type"]) == entity["type"]:
+                raise ApiError(
+                    "invalid_transfer",
+                    f"Transfer group '{entity['transfer_group_id']}' already has a {entity['type']} leg",
+                    details={"transfer_group_id": entity["transfer_group_id"]},
+                )
+            if str(sibling["account_id"]) == entity["account_id"]:
+                raise ApiError(
+                    "invalid_transfer",
+                    "Transfer legs must use distinct accounts",
+                    details={"transfer_group_id": entity["transfer_group_id"]},
+                )
 
 
 def _insert_entity(conn: Connection[Any], entity_type: str, entity: dict[str, Any]) -> int:
@@ -293,6 +324,7 @@ def apply_single_entity(
     raw_entity: Any,
     actor: str,
     metadata_extra: dict[str, Any] | None = None,
+    defer_category_db_check: bool = False,
 ) -> dict[str, Any]:
     """Validate and apply one entity using LWW semantics inside caller's transaction/savepoint."""
     raw_id = raw_entity.get("id") if isinstance(raw_entity, dict) else None
@@ -312,11 +344,11 @@ def apply_single_entity(
         )
 
     entity_id = canonical["id"]
-    found = _fetch_existing(conn, entity_type, entity_id)
+    found = _fetch_existing(conn, entity_type, entity_id, for_update=True)
     meta_base = dict(metadata_extra) if metadata_extra else {}
 
     if found is None:
-        if entity_type == "category":
+        if entity_type == "category" and not defer_category_db_check:
             _validate_category_db_invariants(conn, canonical, None)
         elif entity_type == "transaction":
             _validate_transaction_db_invariants(conn, canonical)
@@ -365,7 +397,7 @@ def apply_single_entity(
     stored_ts = existing["updated_at"]
 
     if incoming_ts > stored_ts:
-        if entity_type == "category":
+        if entity_type == "category" and not defer_category_db_check:
             _validate_category_db_invariants(conn, canonical, existing)
         elif entity_type == "transaction":
             _validate_transaction_db_invariants(conn, canonical)
@@ -445,13 +477,62 @@ def apply_push_batch(
     device_id: str,
 ) -> list[dict[str, Any]]:
     """Apply a push batch in strict topological order using per-item SAVEPOINTs."""
+    # Acquire outer-transaction write lock before any savepoints so seq commit order
+    # and LWW comparisons are strictly serialized with concurrent writers.
+    acquire_write_lock(conn)
+
     actor = f"mobile:{device_id}"
     indexed = list(enumerate(items))
     indexed.sort(key=lambda pair: _topo_tier(pair[1]))
 
     results: list[dict[str, Any] | None] = [None] * len(items)
 
+    # Pre-validate transfer groups contained within the same push batch so malformed pairs
+    # (e.g., same-account out+in or duplicate transfer_in legs) reject ALL legs in the group
+    # instead of applying the first leg and rejecting only the second.
+    batch_transfer_groups: dict[str, list[tuple[int, dict[str, Any]]]] = {}
     for orig_idx, item in indexed:
+        if not isinstance(item, dict) or item.get("entity_type") != "transaction":
+            continue
+        ent = item.get("entity")
+        if not isinstance(ent, dict):
+            continue
+        tg_id = ent.get("transfer_group_id")
+        tx_type = ent.get("type")
+        if isinstance(tg_id, str) and tg_id and tx_type in ("transfer_out", "transfer_in"):
+            batch_transfer_groups.setdefault(tg_id, []).append((orig_idx, ent))
+
+    for tg_id, legs in batch_transfer_groups.items():
+        if len(legs) < 2:
+            continue
+        outs = [ent for _, ent in legs if ent.get("type") == "transfer_out"]
+        ins = [ent for _, ent in legs if ent.get("type") == "transfer_in"]
+        dup_out = len({ent.get("id") for ent in outs}) > 1
+        dup_in = len({ent.get("id") for ent in ins}) > 1
+        same_account = any(
+            o.get("id") != i.get("id") and o.get("account_id") == i.get("account_id")
+            for o in outs
+            for i in ins
+        )
+        if dup_out or dup_in or same_account:
+            msg = (
+                "Transfer legs in batch must use distinct accounts"
+                if same_account
+                else f"Transfer group '{tg_id}' contains duplicate transfer legs"
+            )
+            for orig_idx, ent in legs:
+                results[orig_idx] = {
+                    "entity_type": "transaction",
+                    "entity_id": str(ent.get("id", "")),
+                    "status": "rejected",
+                    "server_seq": None,
+                    "reason_code": "invalid_transfer",
+                    "message": msg,
+                }
+
+    for orig_idx, item in indexed:
+        if results[orig_idx] is not None:
+            continue
         if not isinstance(item, dict):
             results[orig_idx] = {
                 "entity_type": "unknown",
@@ -502,55 +583,158 @@ def apply_push_batch(
     return [r for r in results if r is not None]
 
 
+def _collect_future_dependencies(
+    conn: Connection[Any],
+    page_items: list[dict[str, Any]],
+    page_max_seq: int,
+) -> list[dict[str, Any]]:
+    """Find accounts/categories referenced by `page_items` whose server_seq > page_max_seq.
+
+    When an account or category is updated after its dependent transactions, its server_seq
+    moves forward past those transactions. Including those future-seq dependencies on the
+    page keeps every page self-contained for client-side topological apply without skipping
+    the cursor (`next_seq` stays at `page_max_seq`).
+    """
+    needed_acc_ids: set[str] = set()
+    needed_cat_ids: set[str] = set()
+    included_keys = {(c["entity_type"], c["entity"]["id"]) for c in page_items}
+
+    for item in page_items:
+        etype = item["entity_type"]
+        ent = item["entity"]
+        if etype == "transaction":
+            needed_acc_ids.add(ent["account_id"])
+            if ent["category_id"] is not None:
+                needed_cat_ids.add(ent["category_id"])
+        elif etype == "category" and ent["parent_id"] is not None:
+            needed_cat_ids.add(ent["parent_id"])
+
+    deps: dict[tuple[str, str], dict[str, Any]] = {}
+
+    # Resolve referenced categories (and their Level-1 parents) that sit past page_max_seq
+    frontier = set(needed_cat_ids)
+    while frontier:
+        missing = [
+            cid
+            for cid in frontier
+            if ("category", cid) not in included_keys and ("category", cid) not in deps
+        ]
+        frontier = set()
+        if not missing:
+            break
+        rows = conn.execute(
+            "SELECT * FROM categories WHERE id = ANY(%s::UUID[])",
+            (missing,),
+        ).fetchall()
+        for row in rows:
+            cid = str(row["id"])
+            seq = int(row["server_seq"])
+            if seq > page_max_seq:
+                cat_dict = serialize_category_row(row)
+                deps[("category", cid)] = {
+                    "server_seq": seq,
+                    "entity_type": "category",
+                    "entity": cat_dict,
+                }
+                if cat_dict["parent_id"] is not None:
+                    frontier.add(cat_dict["parent_id"])
+
+    missing_accs = [aid for aid in needed_acc_ids if ("account", aid) not in included_keys]
+    if missing_accs:
+        rows = conn.execute(
+            "SELECT * FROM accounts WHERE id = ANY(%s::UUID[])",
+            (missing_accs,),
+        ).fetchall()
+        for row in rows:
+            aid = str(row["id"])
+            seq = int(row["server_seq"])
+            if seq > page_max_seq:
+                deps[("account", aid)] = {
+                    "server_seq": seq,
+                    "entity_type": "account",
+                    "entity": serialize_account_row(row),
+                }
+
+    return sorted(deps.values(), key=lambda c: c["server_seq"])
+
+
 def pull_changes(
     conn: Connection[Any],
     *,
     since_seq: int,
     limit: int,
 ) -> dict[str, Any]:
-    """Fetch changes with server_seq > since_seq ordered by server_seq ASC."""
-    rows = conn.execute(
-        """
-        SELECT server_seq, entity_type, entity_id
-        FROM (
-            SELECT server_seq, 'account'::TEXT AS entity_type, id AS entity_id
-            FROM accounts
-            WHERE server_seq > %s
-            UNION ALL
-            SELECT server_seq, 'category'::TEXT AS entity_type, id AS entity_id
-            FROM categories
-            WHERE server_seq > %s
-            UNION ALL
-            SELECT server_seq, 'transaction'::TEXT AS entity_type, id AS entity_id
-            FROM transactions
-            WHERE server_seq > %s
-        ) combined
-        ORDER BY server_seq ASC
-        LIMIT %s
-        """,
-        (since_seq, since_seq, since_seq, limit + 1),
-    ).fetchall()
+    """Fetch snapshot-consistent, dependency-complete changes ordered by server_seq ASC."""
+    # Single REPEATABLE READ READ ONLY snapshot prevents concurrent updates from
+    # shifting server_seq between index selection and entity reads.
+    with conn.transaction():
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
 
-    has_more = len(rows) > limit
-    page = rows[:limit]
+        rows = conn.execute(
+            """
+            SELECT server_seq, entity_type, entity_id
+            FROM (
+                SELECT server_seq, 'account'::TEXT AS entity_type, id AS entity_id
+                FROM accounts
+                WHERE server_seq > %s
+                UNION ALL
+                SELECT server_seq, 'category'::TEXT AS entity_type, id AS entity_id
+                FROM categories
+                WHERE server_seq > %s
+                UNION ALL
+                SELECT server_seq, 'transaction'::TEXT AS entity_type, id AS entity_id
+                FROM transactions
+                WHERE server_seq > %s
+            ) combined
+            ORDER BY server_seq ASC
+            LIMIT %s
+            """,
+            (since_seq, since_seq, since_seq, limit + 1),
+        ).fetchall()
 
-    changes: list[dict[str, Any]] = []
-    for item in page:
-        etype = str(item["entity_type"])
-        eid = str(item["entity_id"])
-        fetched = _fetch_existing(conn, etype, eid)
-        if fetched is None:
-            continue
-        entity_dict, seq = fetched
-        changes.append(
-            {
-                "server_seq": seq,
-                "entity_type": etype,
-                "entity": entity_dict,
+        has_more = len(rows) > limit
+        raw_page = rows[:limit]
+
+        page_items: list[dict[str, Any]] = []
+        for item in raw_page:
+            etype = str(item["entity_type"])
+            eid = str(item["entity_id"])
+            fetched = _fetch_existing(conn, etype, eid)
+            if fetched is None:
+                continue
+            entity_dict, seq = fetched
+            page_items.append(
+                {
+                    "server_seq": seq,
+                    "entity_type": etype,
+                    "entity": entity_dict,
+                }
+            )
+
+        if not page_items:
+            return {
+                "since_seq": since_seq,
+                "next_seq": since_seq,
+                "has_more": False,
+                "changes": [],
             }
-        )
 
-    next_seq = changes[-1]["server_seq"] if changes else since_seq
+        page_max_seq = page_items[-1]["server_seq"]
+        future_deps: list[dict[str, Any]] = []
+        if has_more:
+            future_deps = _collect_future_dependencies(conn, page_items, page_max_seq)
+            # Shrink contiguous prefix if needed so len(page_items) + len(future_deps) <= limit
+            # while always keeping at least 1 primary item so the cursor advances.
+            while len(page_items) > 1 and len(page_items) + len(future_deps) > limit:
+                overflow = len(page_items) + len(future_deps) - limit
+                new_len = max(1, len(page_items) - overflow)
+                page_items = page_items[:new_len]
+                page_max_seq = page_items[-1]["server_seq"]
+                future_deps = _collect_future_dependencies(conn, page_items, page_max_seq)
+
+        changes = sorted([*page_items, *future_deps], key=lambda c: c["server_seq"])
+        next_seq = page_max_seq
+
     return {
         "since_seq": since_seq,
         "next_seq": next_seq,

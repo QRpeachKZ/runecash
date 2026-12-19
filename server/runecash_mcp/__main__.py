@@ -5,9 +5,11 @@ from __future__ import annotations
 import argparse
 import sys
 
+import uvicorn
+
 from runecash_mcp.client import RuneCashApiClient
 from runecash_mcp.config import McpConfigError, load_mcp_config
-from runecash_mcp.server import build_mcp_server
+from runecash_mcp.server import build_mcp_server, build_streamable_http_app
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -42,8 +44,13 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    mcp = build_mcp_server(config, client)
-    mcp.run(transport=args.transport)
+    if args.transport == "stdio":
+        mcp = build_mcp_server(config, client)
+        mcp.run(transport="stdio")
+        return 0
+
+    asgi_app = build_streamable_http_app(config, client)
+    uvicorn.run(asgi_app, host=config.host, port=config.port, log_level="info")
     return 0
 
 

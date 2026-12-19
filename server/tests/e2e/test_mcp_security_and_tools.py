@@ -20,6 +20,7 @@ from tests.e2e.conftest import (
     compose_cmd,
     fetch_audit_rows,
     load_scenario,
+    mcp_http_client,
 )
 
 
@@ -104,7 +105,8 @@ async def test_mcp_tool_schemas_read_only_omission_and_all_8_tools(
     # 1. Verify read_only MCP instance omits write tools completely
     s_ro = scenarios["read_only_mcp_omits_write_tools"]
     async with (
-        streamable_http_client(MCP_RO_URL) as (read_s, write_s, _),
+        mcp_http_client("analyst_ro") as ro_http,
+        streamable_http_client(MCP_RO_URL, http_client=ro_http) as (read_s, write_s, _),
         ClientSession(read_s, write_s) as ro_session,
     ):
         await ro_session.initialize()
@@ -144,7 +146,8 @@ async def test_mcp_tool_schemas_read_only_omission_and_all_8_tools(
     s_idem = scenarios["idempotency_key_replay_and_conflict"]
 
     async with (
-        streamable_http_client(MCP_RW_URL) as (read_s, write_s, _),
+        mcp_http_client("hermes_rw") as rw_http,
+        streamable_http_client(MCP_RW_URL, http_client=rw_http) as (read_s, write_s, _),
         ClientSession(read_s, write_s) as rw_session,
     ):
         await rw_session.initialize()
@@ -344,3 +347,128 @@ async def test_mcp_stdio_transport_handshake() -> None:
             "list_transactions",
             "get_summary",
         }
+
+def test_mcp_streamable_http_bearer_auth_and_patch_origin_spoof(
+    api_client: httpx.Client,
+    proxy_client: httpx.Client,
+) -> None:
+    """Verify SEC_0001 bearer auth on Streamable HTTP and Finding 2 PATCH origin_mismatch."""
+    # 1. Streamable HTTP MCP endpoints fail closed (401) without/with wrong Bearer token
+    for base_url in (MCP_RW_URL, MCP_RO_URL):
+        root_url = base_url.rsplit("/mcp", 1)[0]
+        # /health remains reachable on loopback for container healthcheck
+        h = httpx.get(f"{root_url}/health", timeout=10.0)
+        assert h.status_code == 200
+
+        # Missing Authorization -> 401
+        r_missing = httpx.post(
+            base_url,
+            headers={"Accept": "application/json, text/event-stream"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            timeout=10.0,
+        )
+        assert r_missing.status_code == 401
+        assert r_missing.json()["error"]["code"] == "unauthorized"
+
+        # Wrong Bearer token -> 401
+        r_wrong = httpx.post(
+            base_url,
+            headers={
+                "Authorization": "Bearer wrong-mcp-token",
+                "Accept": "application/json, text/event-stream",
+            },
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            timeout=10.0,
+        )
+        assert r_wrong.status_code == 401
+        assert r_wrong.json()["error"]["code"] == "unauthorized"
+
+    # 2. Finding 2: PATCH /api/v1/transactions/{id} rejects spoofed origin with 403 origin_mismatch
+    acc_id = "019b3500-0000-7000-8000-000000009001"
+    r_acc = api_client.post(
+        "/api/v1/accounts",
+        headers=auth_headers("hermes_rw"),
+        json={
+            "id": acc_id,
+            "name": "Patch Auth Test",
+            "currency": "RUB",
+            "opening_balance_minor": 0,
+        },
+    )
+    assert r_acc.status_code == 201
+
+    tx_hermes = "019b3500-0000-7000-8000-000000009002"
+    r_tx = api_client.post(
+        "/api/v1/transactions",
+        headers=auth_headers("hermes_rw"),
+        json={
+            "idempotency_key": tx_hermes,
+            "account_id": acc_id,
+            "type": "expense",
+            "amount_minor": 1200,
+            "occurred_at": "2026-12-19T12:00:00.000Z",
+            "note": "Created by hermes",
+        },
+    )
+    assert r_tx.status_code == 201
+
+    r_spoof = api_client.patch(
+        f"/api/v1/transactions/{tx_hermes}",
+        headers=auth_headers("hermes_rw"),
+        json={"origin": "mobile", "note": "Spoofed on PATCH"},
+    )
+    assert r_spoof.status_code == 403
+    assert r_spoof.json()["error"]["code"] == "origin_mismatch"
+
+    # Also create a mobile-origin transaction via sync push and verify:
+    # (a) PATCH with origin="agent:hermes" -> 403 origin_immutable
+    # (b) PATCH without origin -> 200 preserving origin="mobile" and recording actor="agent:hermes"
+    tx_mobile = "019b3500-0000-7000-8000-000000009003"
+    r_push = proxy_client.post(
+        "/api/v1/sync/push",
+        headers=auth_headers("mobile_sync", device_id="dev-patch"),
+        json={
+            "protocol_version": 1,
+            "items": [
+                {
+                    "entity_type": "transaction",
+                    "entity": {
+                        "id": tx_mobile,
+                        "account_id": acc_id,
+                        "category_id": None,
+                        "type": "expense",
+                        "amount_minor": 3000,
+                        "occurred_at": "2026-12-19T12:01:00.000Z",
+                        "note": "Created on mobile",
+                        "tags": [],
+                        "transfer_group_id": None,
+                        "status": "confirmed",
+                        "origin": "mobile",
+                        "updated_at": "2026-12-19T12:01:00.000Z",
+                        "deleted_at": None,
+                    },
+                }
+            ],
+        },
+    )
+    assert r_push.status_code == 200
+    assert r_push.json()["results"][0]["status"] == "applied"
+
+    r_imm = api_client.patch(
+        f"/api/v1/transactions/{tx_mobile}",
+        headers=auth_headers("hermes_rw"),
+        json={"origin": "agent:hermes", "note": "Try overwrite origin"},
+    )
+    assert r_imm.status_code == 403
+    assert r_imm.json()["error"]["code"] == "origin_immutable"
+
+    r_ok = api_client.patch(
+        f"/api/v1/transactions/{tx_mobile}",
+        headers=auth_headers("hermes_rw"),
+        json={"note": "Edited by hermes"},
+    )
+    assert r_ok.status_code == 200
+    assert r_ok.json()["transaction"]["origin"] == "mobile"
+    audits = fetch_audit_rows(tx_mobile)
+    assert audits[-1]["action"] == "update"
+    assert audits[-1]["actor"] == "agent:hermes"

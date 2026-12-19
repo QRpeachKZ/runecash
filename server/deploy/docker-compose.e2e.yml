@@ -37,6 +37,7 @@ services:
       RUNECASH_MCP_PERMISSIONS: read_write
       RUNECASH_API_URL: http://runecash-api:8000
       RUNECASH_API_TOKEN: e2e-hermes-rw-token
+      RUNECASH_MCP_AUTH_TOKEN: e2e-hermes-mcp-auth-token
       RUNECASH_MCP_HOST: "0.0.0.0"
       RUNECASH_MCP_PORT: "8090"
     ports: !override
@@ -52,6 +53,7 @@ services:
       RUNECASH_MCP_PERMISSIONS: read_only
       RUNECASH_API_URL: http://runecash-api:8000
       RUNECASH_API_TOKEN: e2e-analyst-ro-token
+      RUNECASH_MCP_AUTH_TOKEN: e2e-analyst-mcp-auth-token
       RUNECASH_MCP_HOST: "0.0.0.0"
       RUNECASH_MCP_PORT: "8090"
     ports:
