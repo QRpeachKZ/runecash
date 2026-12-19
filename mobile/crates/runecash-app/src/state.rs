@@ -11,7 +11,7 @@ use runecash_domain::{
 use runecash_store::{
     AutofillSuggestion, Store, SyncState, TransactionFilter, seed_starter_if_empty,
 };
-use runecash_sync::{SyncClient, SyncClientConfig};
+use runecash_sync::{SyncClient, SyncClientConfig, validate_server_url};
 
 use crate::i18n::Language;
 use crate::theme::ThemeMode;
@@ -991,10 +991,16 @@ impl AppState {
         }
     }
 
-    pub fn save_sync_settings(&mut self) {
+    pub fn save_sync_settings(&mut self) -> bool {
         let url = self.sync_url_edit.text.trim().to_string();
         let token = self.sync_token_edit.text.trim().to_string();
         let device = self.sync_device_edit.text.trim().to_string();
+        if !url.is_empty()
+            && let Err(err) = validate_server_url(&url)
+        {
+            self.set_toast(err.to_string(), true);
+            return false;
+        }
         match self.store.update_sync_config(
             if url.is_empty() { None } else { Some(&url) },
             if token.is_empty() { None } else { Some(&token) },
@@ -1007,8 +1013,12 @@ impl AppState {
             Ok(st) => {
                 self.sync_state = st;
                 self.set_toast("Sync settings saved", false);
+                true
             }
-            Err(e) => self.set_toast(e.to_string(), true),
+            Err(e) => {
+                self.set_toast(e.to_string(), true);
+                false
+            }
         }
     }
 
@@ -1017,7 +1027,9 @@ impl AppState {
         if self.sync_in_flight {
             return;
         }
-        self.save_sync_settings();
+        if !self.save_sync_settings() {
+            return;
+        }
         if self.sync_state.server_url.is_none() || self.sync_state.auth_token.is_none() {
             self.set_toast("Configure server URL & token first", true);
             return;

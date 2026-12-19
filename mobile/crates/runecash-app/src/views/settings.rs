@@ -253,7 +253,7 @@ fn build_sync_card(s: &AppState, p: &ThemePalette, t: &Copy) -> El {
             .gap(space::SM)
             .child(
                 secondary_button("sync-save-btn", t.save_sync_btn, p, |s: &mut AppState| {
-                    s.save_sync_settings()
+                    s.save_sync_settings();
                 })
                 .grow(1.0),
             )

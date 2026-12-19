@@ -9,6 +9,7 @@ use runecash_domain::{
 };
 use runecash_store::{Store, StoreError};
 use serde::{Deserialize, Serialize};
+use url::{Host, Url};
 
 pub const SYNC_PROTOCOL_VERSION: u32 = 1;
 pub const MAX_BATCH_ITEMS: usize = 500;
@@ -126,15 +127,49 @@ pub struct SyncClient {
     agent: ureq::Agent,
 }
 
+/// Validates the sync base URL before any authenticated request can be built.
+/// HTTPS is required everywhere; cleartext HTTP is limited to loopback so local
+/// integration tests and on-device development servers cannot leave the machine.
+pub fn validate_server_url(server_url: &str) -> Result<String, SyncError> {
+    let trimmed = server_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(SyncError::InvalidConfig(
+            "server_url cannot be empty".into(),
+        ));
+    }
+    let parsed = Url::parse(trimmed).map_err(|e| {
+        SyncError::InvalidConfig(format!("server_url must be an absolute URL: {e}"))
+    })?;
+    let Some(host) = parsed.host() else {
+        return Err(SyncError::InvalidConfig(
+            "server_url must include a host".into(),
+        ));
+    };
+    let loopback_host = match host {
+        Host::Ipv4(ip) => ip.is_loopback(),
+        Host::Ipv6(ip) => ip.is_loopback(),
+        Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+    };
+
+    match parsed.scheme() {
+        "https" => Ok(trimmed.to_string()),
+        "http" if loopback_host => Ok(trimmed.to_string()),
+        "http" => Err(SyncError::InvalidConfig(
+            "server_url must use https; cleartext http is allowed only for loopback test servers"
+                .into(),
+        )),
+        scheme => Err(SyncError::InvalidConfig(format!(
+            "unsupported server_url scheme '{scheme}'; use https"
+        ))),
+    }
+}
+
 impl SyncClient {
-    pub fn new(config: SyncClientConfig) -> Result<Self, SyncError> {
-        if config.server_url.trim().is_empty() {
-            return Err(SyncError::InvalidConfig(
-                "server_url cannot be empty".into(),
-            ));
-        }
+    pub fn new(mut config: SyncClientConfig) -> Result<Self, SyncError> {
+        config.server_url = validate_server_url(&config.server_url)?;
         validate_device_id(&config.device_id)?;
         let agent = ureq::AgentBuilder::new()
+            .redirects(0)
             .timeout_connect(config.timeout)
             .timeout_read(config.timeout)
             .timeout_write(config.timeout)

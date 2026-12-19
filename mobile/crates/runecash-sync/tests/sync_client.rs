@@ -160,3 +160,55 @@ fn sync_client_push_pull_clock_skew_and_rejected_items() {
     assert_eq!(pulled.origin, "agent:hermes");
     assert_eq!(pulled.amount_minor, 32000);
 }
+
+fn test_config(server_url: &str) -> SyncClientConfig {
+    SyncClientConfig {
+        server_url: server_url.to_string(),
+        auth_token: "test-mobile-token".to_string(),
+        device_id: "pixel-9-test".to_string(),
+        timeout: Duration::from_secs(5),
+    }
+}
+
+#[test]
+fn sync_client_rejects_cleartext_http_outside_loopback() {
+    for url in [
+        "http://runecash.example.com",
+        "http://192.168.1.20:8080",
+        "http://172.16.0.2",
+    ] {
+        let err = match SyncClient::new(test_config(url)) {
+            Err(err) => err,
+            Ok(_) => panic!("{url} must not be accepted"),
+        };
+        assert!(
+            err.to_string().contains("must use https"),
+            "unexpected error for {url}: {err}"
+        );
+    }
+}
+
+#[test]
+fn sync_client_rejects_missing_or_non_http_scheme() {
+    for url in ["runecash.example.com", "ftp://runecash.example.com"] {
+        assert!(
+            SyncClient::new(test_config(url)).is_err(),
+            "{url} must not be accepted"
+        );
+    }
+}
+
+#[test]
+fn sync_client_accepts_https_and_loopback_http() {
+    for url in [
+        "https://runecash.example.com",
+        "http://127.0.0.1:8080",
+        "http://localhost:8080",
+        "http://[::1]:8080",
+    ] {
+        assert!(
+            SyncClient::new(test_config(url)).is_ok(),
+            "{url} must be accepted"
+        );
+    }
+}
