@@ -15,9 +15,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from e2e_summary import ensure_suite_log_dir, open_log_nofollow
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCENARIOS_DIR = REPO_ROOT / "contracts" / "scenarios"
-LOG_DIR = Path(os.environ.get("RUNECASH_E2E_LOG_DIR", "/tmp/runecash-e2e")) / "contracts"
+LOG_ROOT = Path(os.environ.get("RUNECASH_E2E_LOG_DIR", "/tmp/runecash-e2e"))
 
 UUIDV7_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
 CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
@@ -499,8 +501,13 @@ def check_contract_docs_present(log: list[str]) -> None:
     log.append("contract_docs: all 3 frozen contract specs present")
 
 
+def write_log_safe(log_path: Path, content: str) -> None:
+    with open_log_nofollow(log_path) as fh:
+        fh.write(content.encode("utf-8"))
+
+
 def main() -> int:
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    log_dir = ensure_suite_log_dir("contracts", root=LOG_ROOT)
     checks = [
         ("contract_docs", check_contract_docs_present),
         ("domain_invariants", check_domain_invariants),
@@ -512,15 +519,15 @@ def main() -> int:
     for name, fn in checks:
         t0 = time.monotonic()
         trace: list[str] = []
-        log_path = LOG_DIR / f"{name}.log"
+        log_path = log_dir / f"{name}.log"
         try:
             fn(trace)
             elapsed_ms = int((time.monotonic() - t0) * 1000)
-            log_path.write_text("\n".join(trace) + "\n", encoding="utf-8")
+            write_log_safe(log_path, "\n".join(trace) + "\n")
             print(f"PASS contracts/{name} {elapsed_ms}ms")
         except Exception as exc:
             elapsed_ms = int((time.monotonic() - t0) * 1000)
-            log_path.write_text("\n".join(trace + [f"ERROR: {exc!r}"]) + "\n", encoding="utf-8")
+            write_log_safe(log_path, "\n".join(trace + [f"ERROR: {exc!r}"]) + "\n")
             print(f"FAIL contracts/{name} {elapsed_ms}ms (log={log_path})")
             print(f"  | {exc}")
             failed += 1

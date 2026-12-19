@@ -13,12 +13,51 @@ from __future__ import annotations
 
 import argparse
 import os
+import stat
 import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import BinaryIO
 
 LOG_ROOT = Path(os.environ.get("RUNECASH_E2E_LOG_DIR", "/tmp/runecash-e2e"))
+
+
+def ensure_private_dir(path: Path) -> Path:
+    """Create or validate a non-symlink directory owned by the current user."""
+    if path.exists() or path.is_symlink():
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise PermissionError(f"Refusing to use non-directory or symlink log path: {path}")
+        if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+            raise PermissionError(f"Refusing to use log directory owned by another user: {path}")
+    else:
+        path.mkdir(mode=0o700, parents=False, exist_ok=True)
+        os.chmod(path, 0o700)
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise PermissionError(f"Log directory changed unexpectedly: {path}")
+        if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+            raise PermissionError(f"Log directory owned by another user after creation: {path}")
+    return path
+
+
+def ensure_suite_log_dir(suite: str, root: Path = LOG_ROOT) -> Path:
+    """Validate/create <root>/<suite> safely without following symlinks."""
+    if not root.parent.exists():
+        root.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    safe_root = ensure_private_dir(root)
+    safe_suite = suite.replace("/", "_").replace(" ", "_")
+    return ensure_private_dir(safe_root / safe_suite)
+
+
+def open_log_nofollow(log_path: Path) -> BinaryIO:
+    """Open a log file for writing without following symlinks (mode 0600)."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(log_path, flags, 0o600)
+    return os.fdopen(fd, "wb")
 
 
 def main() -> int:
@@ -41,13 +80,12 @@ def main() -> int:
         print(f"FAIL {args.suite}/{args.scenario} 0ms (no command provided)", file=sys.stderr)
         return 2
 
-    suite_dir = LOG_ROOT / args.suite
-    suite_dir.mkdir(parents=True, exist_ok=True)
+    suite_dir = ensure_suite_log_dir(args.suite)
     safe_name = args.scenario.replace("/", "_").replace(" ", "_")
     log_path = suite_dir / f"{safe_name}.log"
 
     t0 = time.monotonic()
-    with log_path.open("wb") as log_file:
+    with open_log_nofollow(log_path) as log_file:
         proc = subprocess.run(cmd, stdout=log_file, stderr=subprocess.STDOUT)
     elapsed_ms = int((time.monotonic() - t0) * 1000)
 
