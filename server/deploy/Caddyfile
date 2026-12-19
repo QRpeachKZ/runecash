@@ -1,0 +1,33 @@
+{
+	servers {
+		protocols h1 h2
+	}
+}
+
+{$RUNECASH_DOMAIN} {
+	encode zstd gzip
+
+	request_body {
+		max_size 5MB
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		-Server
+	}
+
+	@public_sync {
+		path /api/v1/health /api/v1/sync/push /api/v1/sync/pull
+	}
+
+	handle @public_sync {
+		reverse_proxy runecash-api:8000
+	}
+
+	handle {
+		header Content-Type "application/json"
+		respond `{"error":{"code":"route_not_exposed","message":"Endpoint is not exposed publicly"}}` 403
+	}
+}

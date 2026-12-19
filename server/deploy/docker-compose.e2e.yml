@@ -1,0 +1,75 @@
+# E2E overlay for isolated local integration tests (never use these test tokens in production)
+services:
+  runecash-db:
+    restart: "no"
+    environment:
+      POSTGRES_DB: runecash_e2e
+      POSTGRES_USER: runecash_e2e
+      POSTGRES_PASSWORD: runecash_e2e_password
+
+  runecash-api:
+    restart: "no"
+    environment:
+      RUNECASH_DATABASE_URL: postgresql://runecash_e2e:runecash_e2e_password@runecash-db:5432/runecash_e2e
+      RUNECASH_MOBILE_TOKEN: e2e-mobile-sync-token
+      RUNECASH_AGENT_TOKENS_JSON: '{"e2e-hermes-rw-token":{"origin":"agent:hermes","permissions":"read_write"},"e2e-analyst-ro-token":{"origin":"agent:analyst","permissions":"read_only"}}'
+      RUNECASH_AUTO_MIGRATE: "true"
+    ports:
+      - "127.0.0.1:18000:8000"
+
+  reverse-proxy:
+    restart: "no"
+    ports: !override
+      - "127.0.0.1:18080:80"
+    volumes: !override
+      - ./Caddyfile.e2e:/etc/caddy/Caddyfile:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:80/api/v1/health >/dev/null 2>&1 || exit 1"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+      start_period: 2s
+
+  runecash-mcp-hermes:
+    restart: "no"
+    environment:
+      RUNECASH_MCP_ORIGIN: agent:hermes
+      RUNECASH_MCP_PERMISSIONS: read_write
+      RUNECASH_API_URL: http://runecash-api:8000
+      RUNECASH_API_TOKEN: e2e-hermes-rw-token
+      RUNECASH_MCP_HOST: "0.0.0.0"
+      RUNECASH_MCP_PORT: "8090"
+    ports: !override
+      - "127.0.0.1:18090:8090"
+
+  runecash-mcp-readonly:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.mcp
+    restart: "no"
+    environment:
+      RUNECASH_MCP_ORIGIN: agent:analyst
+      RUNECASH_MCP_PERMISSIONS: read_only
+      RUNECASH_API_URL: http://runecash-api:8000
+      RUNECASH_API_TOKEN: e2e-analyst-ro-token
+      RUNECASH_MCP_HOST: "0.0.0.0"
+      RUNECASH_MCP_PORT: "8090"
+    ports:
+      - "127.0.0.1:18091:8090"
+    depends_on:
+      runecash-api:
+        condition: service_healthy
+    networks:
+      - runecash_internal
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=3)",
+        ]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+      start_period: 2s
