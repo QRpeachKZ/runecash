@@ -25,14 +25,17 @@ LOG_ROOT = Path(os.environ.get("RUNECASH_E2E_LOG_DIR", "/tmp/runecash-e2e"))
 
 def ensure_private_dir(path: Path) -> Path:
     """Create or validate a non-symlink directory owned by the current user."""
-    if path.exists() or path.is_symlink():
-        st = os.lstat(path)
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            raise PermissionError(f"Refusing to use non-directory or symlink log path: {path}")
-        if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
-            raise PermissionError(f"Refusing to use log directory owned by another user: {path}")
-    else:
-        path.mkdir(mode=0o700, parents=False, exist_ok=True)
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise PermissionError(f"Refusing to use non-directory or symlink log path: {path}")
+    if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+        raise PermissionError(f"Refusing to use log directory owned by another user: {path}")
+    if stat.S_IMODE(st.st_mode) & 0o077:
         os.chmod(path, 0o700)
         st = os.lstat(path)
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
