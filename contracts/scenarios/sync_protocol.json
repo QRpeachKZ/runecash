@@ -1,0 +1,501 @@
+{
+  "contract": "sync-protocol",
+  "version": 1,
+  "description": "Executable reference scenarios for State-based Push/Pull sync v1 (topological order, noop, LWW, audit_log, offline bootstrap, clock skew, rejection)",
+  "scenarios": [
+    {
+      "id": "topological_push_unordered_batch",
+      "description": "Client sends transaction, child category, root category, account in reverse dependency order; server applies in topological order without FK failures",
+      "device_id": "pixel-9-a",
+      "initial_server_state": {
+        "accounts": [],
+        "categories": [],
+        "transactions": []
+      },
+      "push_request": {
+        "protocol_version": 1,
+        "items": [
+          {
+            "entity_type": "transaction",
+            "entity": {
+              "id": "019b3500-0000-7000-8000-000000002004",
+              "account_id": "019b3500-0000-7000-8000-000000002001",
+              "category_id": "019b3500-0000-7000-8000-000000002003",
+              "type": "expense",
+              "amount_minor": 42000,
+              "occurred_at": "2026-12-19T09:00:00.000Z",
+              "note": "Offline latte",
+              "tags": ["coffee"],
+              "transfer_group_id": null,
+              "status": "confirmed",
+              "origin": "mobile",
+              "updated_at": "2026-12-19T09:00:00.000Z",
+              "deleted_at": null
+            }
+          },
+          {
+            "entity_type": "category",
+            "entity": {
+              "id": "019b3500-0000-7000-8000-000000002003",
+              "parent_id": "019b3500-0000-7000-8000-000000002002",
+              "name": "Coffee",
+              "kind": "expense",
+              "color": null,
+              "icon": null,
+              "updated_at": "2026-12-19T08:59:00.000Z",
+              "deleted_at": null
+            }
+          },
+          {
+            "entity_type": "category",
+            "entity": {
+              "id": "019b3500-0000-7000-8000-000000002002",
+              "parent_id": null,
+              "name": "Food",
+              "kind": "expense",
+              "color": "#e07a5f",
+              "icon": "utensils",
+              "updated_at": "2026-12-19T08:58:00.000Z",
+              "deleted_at": null
+            }
+          },
+          {
+            "entity_type": "account",
+            "entity": {
+              "id": "019b3500-0000-7000-8000-000000002001",
+              "name": "Cards RUB",
+              "currency": "RUB",
+              "opening_balance_minor": 100000,
+              "opening_balance_at": "2026-12-01T00:00:00.000Z",
+              "archived_at": null,
+              "updated_at": "2026-12-19T08:57:00.000Z",
+              "deleted_at": null
+            }
+          }
+        ]
+      },
+      "expected_apply_order": [
+        "019b3500-0000-7000-8000-000000002001",
+        "019b3500-0000-7000-8000-000000002002",
+        "019b3500-0000-7000-8000-000000002003",
+        "019b3500-0000-7000-8000-000000002004"
+      ],
+      "expected_results": [
+        { "entity_id": "019b3500-0000-7000-8000-000000002004", "status": "applied" },
+        { "entity_id": "019b3500-0000-7000-8000-000000002003", "status": "applied" },
+        { "entity_id": "019b3500-0000-7000-8000-000000002002", "status": "applied" },
+        { "entity_id": "019b3500-0000-7000-8000-000000002001", "status": "applied" }
+      ]
+    },
+    {
+      "id": "idempotent_noop_push",
+      "description": "Pushing an entity with identical canonical state returns noop without incrementing server_seq or adding audit_log rows",
+      "device_id": "pixel-9-a",
+      "initial_server_state": {
+        "accounts": [
+          {
+            "id": "019b3500-0000-7000-8000-000000002101",
+            "name": "Cards RUB",
+            "currency": "RUB",
+            "opening_balance_minor": 100000,
+            "opening_balance_at": "2026-12-01T00:00:00.000Z",
+            "archived_at": null,
+            "updated_at": "2026-12-19T08:57:00.000Z",
+            "deleted_at": null,
+            "server_seq": 10
+          }
+        ],
+        "categories": [],
+        "transactions": []
+      },
+      "push_request": {
+        "protocol_version": 1,
+        "items": [
+          {
+            "entity_type": "account",
+            "entity": {
+              "id": "019b3500-0000-7000-8000-000000002101",
+              "name": "Cards RUB",
+              "currency": "RUB",
+              "opening_balance_minor": 100000,
+              "opening_balance_at": "2026-12-01T00:00:00.000Z",
+              "archived_at": null,
+              "updated_at": "2026-12-19T08:57:00.000Z",
+              "deleted_at": null
+            }
+          }
+        ]
+      },
+      "expected_results": [
+        { "entity_id": "019b3500-0000-7000-8000-000000002101", "status": "noop", "server_seq_unchanged": true }
+      ],
+      "expected_audit_events": []
+    },
+    {
+      "id": "lww_server_wins_superseded_with_audit",
+      "description": "Stale mobile edit loses to newer server version; server returns superseded and persists full losing client payload in audit_log",
+      "device_id": "pixel-9-a",
+      "initial_server_state": {
+        "accounts": [
+          {
+            "id": "019b3500-0000-7000-8000-000000002201",
+            "name": "Cards RUB",
+            "currency": "RUB",
+            "opening_balance_minor": 100000,
+            "opening_balance_at": "2026-12-01T00:00:00.000Z",
+            "archived_at": null,
+            "updated_at": "2026-12-19T08:00:00.000Z",
+            "deleted_at": null
+          }
+        ],
+        "categories": [],
+        "transactions": [
+          {
+            "id": "019b3500-0000-7000-8000-000000002202",
+            "account_id": "019b3500-0000-7000-8000-000000002201",
+            "category_id": null,
+            "type": "expense",
+            "amount_minor": 55000,
+            "occurred_at": "2026-12-19T10:00:00.000Z",
+            "note": "Updated by Hermes (newer)",
+            "tags": ["verified"],
+            "transfer_group_id": null,
+            "status": "confirmed",
+            "origin": "agent:hermes",
+            "updated_at": "2026-12-19T10:15:00.000Z",
+            "deleted_at": null
+          }
+        ]
+      },
+      "push_request": {
+        "protocol_version": 1,
+        "items": [
+          {
+            "entity_type": "transaction",
+            "entity": {
+              "id": "019b3500-0000-7000-8000-000000002202",
+              "account_id": "019b3500-0000-7000-8000-000000002201",
+              "category_id": null,
+              "type": "expense",
+              "amount_minor": 50000,
+              "occurred_at": "2026-12-19T10:00:00.000Z",
+              "note": "Stale mobile edit",
+              "tags": [],
+              "transfer_group_id": null,
+              "status": "confirmed",
+              "origin": "agent:hermes",
+              "updated_at": "2026-12-19T10:10:00.000Z",
+              "deleted_at": null
+            }
+          }
+        ]
+      },
+      "expected_results": [
+        {
+          "entity_id": "019b3500-0000-7000-8000-000000002202",
+          "status": "superseded",
+          "reason_code": "server_newer"
+        }
+      ],
+      "expected_winning_note": "Updated by Hermes (newer)",
+      "expected_audit_events": [
+        {
+          "entity_type": "transaction",
+          "entity_id": "019b3500-0000-7000-8000-000000002202",
+          "action": "conflict_superseded",
+          "actor": "mobile:pixel-9-a",
+          "losing_note": "Stale mobile edit",
+          "winning_note": "Updated by Hermes (newer)"
+        }
+      ]
+    },
+    {
+      "id": "lww_client_wins_applied_with_audit",
+      "description": "Newer mobile edit beats older server version; server returns applied, bumps server_seq, and saves full losing server version in audit_log",
+      "device_id": "pixel-9-a",
+      "initial_server_state": {
+        "accounts": [
+          {
+            "id": "019b3500-0000-7000-8000-000000002301",
+            "name": "Cards RUB",
+            "currency": "RUB",
+            "opening_balance_minor": 100000,
+            "opening_balance_at": "2026-12-01T00:00:00.000Z",
+            "archived_at": null,
+            "updated_at": "2026-12-19T08:00:00.000Z",
+            "deleted_at": null
+          }
+        ],
+        "categories": [],
+        "transactions": [
+          {
+            "id": "019b3500-0000-7000-8000-000000002302",
+            "account_id": "019b3500-0000-7000-8000-000000002301",
+            "category_id": null,
+            "type": "expense",
+            "amount_minor": 50000,
+            "occurred_at": "2026-12-19T10:00:00.000Z",
+            "note": "Older server version",
+            "tags": [],
+            "transfer_group_id": null,
+            "status": "confirmed",
+            "origin": "agent:hermes",
+            "updated_at": "2026-12-19T10:10:00.000Z",
+            "deleted_at": null
+          }
+        ]
+      },
+      "push_request": {
+        "protocol_version": 1,
+        "items": [
+          {
+            "entity_type": "transaction",
+            "entity": {
+              "id": "019b3500-0000-7000-8000-000000002302",
+              "account_id": "019b3500-0000-7000-8000-000000002301",
+              "category_id": null,
+              "type": "expense",
+              "amount_minor": 52500,
+              "occurred_at": "2026-12-19T10:00:00.000Z",
+              "note": "Newer mobile fix",
+              "tags": ["adjusted"],
+              "transfer_group_id": null,
+              "status": "confirmed",
+              "origin": "agent:hermes",
+              "updated_at": "2026-12-19T10:20:00.000Z",
+              "deleted_at": null
+            }
+          }
+        ]
+      },
+      "expected_results": [
+        { "entity_id": "019b3500-0000-7000-8000-000000002302", "status": "applied" }
+      ],
+      "expected_winning_note": "Newer mobile fix",
+      "expected_audit_events": [
+        {
+          "entity_type": "transaction",
+          "entity_id": "019b3500-0000-7000-8000-000000002302",
+          "action": "conflict_superseded",
+          "actor": "mobile:pixel-9-a",
+          "losing_note": "Older server version",
+          "winning_note": "Newer mobile fix"
+        }
+      ]
+    },
+    {
+      "id": "lww_equal_timestamp_tie_breaker_server_wins",
+      "description": "When updated_at timestamps are identical but fields differ, server wins deterministically and logs conflict_superseded",
+      "device_id": "pixel-9-a",
+      "initial_server_state": {
+        "accounts": [
+          {
+            "id": "019b3500-0000-7000-8000-000000002401",
+            "name": "Server Name",
+            "currency": "USD",
+            "opening_balance_minor": 1000,
+            "opening_balance_at": "2026-12-01T00:00:00.000Z",
+            "archived_at": null,
+            "updated_at": "2026-12-19T11:00:00.000Z",
+            "deleted_at": null
+          }
+        ],
+        "categories": [],
+        "transactions": []
+      },
+      "push_request": {
+        "protocol_version": 1,
+        "items": [
+          {
+            "entity_type": "account",
+            "entity": {
+              "id": "019b3500-0000-7000-8000-000000002401",
+              "name": "Client Name",
+              "currency": "USD",
+              "opening_balance_minor": 1000,
+              "opening_balance_at": "2026-12-01T00:00:00.000Z",
+              "archived_at": null,
+              "updated_at": "2026-12-19T11:00:00.000Z",
+              "deleted_at": null
+            }
+          }
+        ]
+      },
+      "expected_results": [
+        {
+          "entity_id": "019b3500-0000-7000-8000-000000002401",
+          "status": "superseded",
+          "reason_code": "equal_timestamp_server_wins"
+        }
+      ],
+      "expected_audit_events": [
+        {
+          "entity_type": "account",
+          "entity_id": "019b3500-0000-7000-8000-000000002401",
+          "action": "conflict_superseded",
+          "actor": "mobile:pixel-9-a"
+        }
+      ]
+    },
+    {
+      "id": "offline_bootstrap_snapshot_dedupe",
+      "description": "Phone and server both imported same snapshot UUIDv7 entities; phone also added one offline tx. Push collapses shared entities to noop and applies new offline tx; Pull(since_seq=0) brings server-only agent tx with zero duplicates",
+      "device_id": "pixel-9-a",
+      "shared_snapshot_account_id": "019b3500-0000-7000-8000-000000002501",
+      "offline_mobile_tx_id": "019b3500-0000-7000-8000-000000002502",
+      "server_agent_tx_id": "019b3500-0000-7000-8000-000000002503",
+      "expected_push_outcomes": {
+        "019b3500-0000-7000-8000-000000002501": "noop",
+        "019b3500-0000-7000-8000-000000002502": "applied"
+      },
+      "expected_pull_since_seq": 0,
+      "expected_final_total_transactions": 2
+    },
+    {
+      "id": "clock_skew_warning_threshold",
+      "description": "Clock skew strictly > 60000 ms triggers warning; exactly 60000 ms does not",
+      "threshold_ms": 60000,
+      "cases": [
+        {
+          "client_utc": "2026-12-19T12:00:00.000Z",
+          "server_time": "2026-12-19T12:01:00.000Z",
+          "expected_skew_ms": 60000,
+          "expected_warning": false
+        },
+        {
+          "client_utc": "2026-12-19T12:00:00.000Z",
+          "server_time": "2026-12-19T12:01:00.001Z",
+          "expected_skew_ms": 60001,
+          "expected_warning": true
+        },
+        {
+          "client_utc": "2026-12-19T12:02:30.000Z",
+          "server_time": "2026-12-19T12:00:00.000Z",
+          "expected_skew_ms": 150000,
+          "expected_warning": true
+        }
+      ]
+    },
+    {
+      "id": "rejected_invalid_entity_in_mixed_batch",
+      "description": "Invalid transaction (amount_minor <= 0) and origin-mutation attempt are rejected individually without aborting valid sibling items",
+      "device_id": "pixel-9-a",
+      "initial_server_state": {
+        "accounts": [
+          {
+            "id": "019b3500-0000-7000-8000-000000002601",
+            "name": "Cards RUB",
+            "currency": "RUB",
+            "opening_balance_minor": 100000,
+            "opening_balance_at": "2026-12-01T00:00:00.000Z",
+            "archived_at": null,
+            "updated_at": "2026-12-19T08:00:00.000Z",
+            "deleted_at": null
+          }
+        ],
+        "categories": [],
+        "transactions": [
+          {
+            "id": "019b3500-0000-7000-8000-000000002602",
+            "account_id": "019b3500-0000-7000-8000-000000002601",
+            "category_id": null,
+            "type": "expense",
+            "amount_minor": 1000,
+            "occurred_at": "2026-12-19T09:00:00.000Z",
+            "note": "Created by Hermes",
+            "tags": [],
+            "transfer_group_id": null,
+            "status": "confirmed",
+            "origin": "agent:hermes",
+            "updated_at": "2026-12-19T09:00:00.000Z",
+            "deleted_at": null
+          }
+        ]
+      },
+      "push_request": {
+        "protocol_version": 1,
+        "items": [
+          {
+            "entity_type": "transaction",
+            "entity": {
+              "id": "019b3500-0000-7000-8000-000000002603",
+              "account_id": "019b3500-0000-7000-8000-000000002601",
+              "category_id": null,
+              "type": "expense",
+              "amount_minor": 0,
+              "occurred_at": "2026-12-19T09:10:00.000Z",
+              "note": "Invalid zero amount",
+              "tags": [],
+              "transfer_group_id": null,
+              "status": "confirmed",
+              "origin": "mobile",
+              "updated_at": "2026-12-19T09:10:00.000Z",
+              "deleted_at": null
+            }
+          },
+          {
+            "entity_type": "transaction",
+            "entity": {
+              "id": "019b3500-0000-7000-8000-000000002602",
+              "account_id": "019b3500-0000-7000-8000-000000002601",
+              "category_id": null,
+              "type": "expense",
+              "amount_minor": 1000,
+              "occurred_at": "2026-12-19T09:00:00.000Z",
+              "note": "Attempting origin tamper",
+              "tags": [],
+              "transfer_group_id": null,
+              "status": "confirmed",
+              "origin": "mobile",
+              "updated_at": "2026-12-19T09:15:00.000Z",
+              "deleted_at": null
+            }
+          },
+          {
+            "entity_type": "transaction",
+            "entity": {
+              "id": "019b3500-0000-7000-8000-000000002604",
+              "account_id": "019b3500-0000-7000-8000-000000002601",
+              "category_id": null,
+              "type": "expense",
+              "amount_minor": 25000,
+              "occurred_at": "2026-12-19T09:20:00.000Z",
+              "note": "Valid sibling item",
+              "tags": [],
+              "transfer_group_id": null,
+              "status": "confirmed",
+              "origin": "mobile",
+              "updated_at": "2026-12-19T09:20:00.000Z",
+              "deleted_at": null
+            }
+          }
+        ]
+      },
+      "expected_results": [
+        {
+          "entity_id": "019b3500-0000-7000-8000-000000002603",
+          "status": "rejected",
+          "reason_code": "invalid_amount"
+        },
+        {
+          "entity_id": "019b3500-0000-7000-8000-000000002602",
+          "status": "rejected",
+          "reason_code": "origin_immutable"
+        },
+        {
+          "entity_id": "019b3500-0000-7000-8000-000000002604",
+          "status": "applied"
+        }
+      ]
+    },
+    {
+      "id": "outbox_inflight_modification_preserved",
+      "description": "If local entity is modified again while Push is in flight, local_rev increments and outbox entry MUST NOT be deleted when Push response arrives",
+      "entity_id": "019b3500-0000-7000-8000-000000002701",
+      "pushed_local_rev": 1,
+      "current_local_rev_on_ack": 2,
+      "push_status": "applied",
+      "expected_outbox_deleted": false
+    }
+  ]
+}
