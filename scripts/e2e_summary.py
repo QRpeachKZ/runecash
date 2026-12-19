@@ -24,7 +24,11 @@ LOG_ROOT = Path(os.environ.get("RUNECASH_E2E_LOG_DIR", "/tmp/runecash-e2e"))
 
 
 def ensure_private_dir(path: Path) -> Path:
-    """Create or validate a non-symlink directory owned by the current user."""
+    """Create (0700) or validate a non-symlink, non-group/world-writable dir owned by current user.
+
+    Never mutates permissions of a pre-existing directory so shared read-only artifact roots
+    (e.g. 0750/0755) keep their mode; refuses group/world-writable directories instead.
+    """
     try:
         os.mkdir(path, 0o700)
     except FileExistsError:
@@ -35,13 +39,11 @@ def ensure_private_dir(path: Path) -> Path:
         raise PermissionError(f"Refusing to use non-directory or symlink log path: {path}")
     if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
         raise PermissionError(f"Refusing to use log directory owned by another user: {path}")
-    if stat.S_IMODE(st.st_mode) & 0o077:
-        os.chmod(path, 0o700)
-        st = os.lstat(path)
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            raise PermissionError(f"Log directory changed unexpectedly: {path}")
-        if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
-            raise PermissionError(f"Log directory owned by another user after creation: {path}")
+    if stat.S_IMODE(st.st_mode) & 0o022:
+        raise PermissionError(
+            f"Refusing to use group/world-writable log directory {path}; "
+            "set RUNECASH_E2E_LOG_DIR to a private or non-writable-by-others directory"
+        )
     return path
 
 
