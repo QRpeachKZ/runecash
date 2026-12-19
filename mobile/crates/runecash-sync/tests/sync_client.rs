@@ -485,3 +485,101 @@ fn sync_config_rejects_invalid_url_without_persisting() {
     assert_eq!(st.server_url.as_deref(), Some("https://good.example.com"));
     assert_eq!(st.auth_token.as_deref(), Some("tok"));
 }
+
+#[test]
+fn sync_delayed_response_from_old_server_does_not_overwrite_new_server_cursor() {
+    let db_path = std::env::temp_dir().join(format!("runecash-server-switch-{}.db", new_uuidv7()));
+    let store = Store::open(&db_path).unwrap();
+    let server_time = now_utc_rfc3339_ms();
+
+    let acc_from_a = "019b3500-0000-7000-8000-000000003401".to_string();
+    let acc_from_b = "019b3500-0000-7000-8000-000000003402".to_string();
+
+    // Server B has an account at seq 17 (lower than Server A's delayed seq 900).
+    let pull_b_body = json!({
+        "protocol_version": 1,
+        "server_time": server_time,
+        "since_seq": 0,
+        "next_seq": 17,
+        "has_more": false,
+        "changes": [
+            {"server_seq": 17, "entity_type": "account", "entity": account_json(&acc_from_b, "Server B Acc", 5000, "2026-12-19T12:00:00.000Z")}
+        ]
+    })
+    .to_string();
+    let (url_b, handle_b) = spawn_mock_server(vec![(200, pull_b_body)]);
+
+    // Server A responds to pull with seq 900 AFTER another connection switches sync_state to Server B.
+    let pull_a_body = json!({
+        "protocol_version": 1,
+        "server_time": server_time,
+        "since_seq": 10,
+        "next_seq": 900,
+        "has_more": false,
+        "changes": [
+            {"server_seq": 900, "entity_type": "account", "entity": account_json(&acc_from_a, "Server A Acc", 9000, "2026-12-19T12:00:00.000Z")}
+        ]
+    })
+    .to_string();
+    let listener_a = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url_a = format!("http://{}", listener_a.local_addr().unwrap());
+
+    store
+        .update_sync_config(Some(&url_a), Some("token-a"), Some("pixel-9-test"))
+        .unwrap();
+    store.apply_pulled_changes(&[], 10).unwrap();
+
+    let db_for_switch = db_path.clone();
+    let url_b_for_switch = url_b.clone();
+    let handle_a = thread::spawn(move || {
+        let (mut stream, _) = listener_a.accept().unwrap();
+        let req = read_request(&stream);
+        // Simulate the user saving Server B's URL while Server A's pull is in flight.
+        let other = Store::open(&db_for_switch).unwrap();
+        other
+            .update_sync_config(Some(&url_b_for_switch), Some("token-b"), None)
+            .unwrap();
+        drop(other);
+        write_response(&mut stream, 200, &pull_a_body);
+        req
+    });
+
+    let client_a = SyncClient::new(test_config(&url_a)).unwrap();
+    let err = client_a.sync_now(&store, false).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            runecash_sync::SyncError::Store(runecash_store::StoreError::SyncConfigChanged)
+        ),
+        "expected SyncConfigChanged when server URL switched mid-flight, got: {err}"
+    );
+    let req_a = handle_a.join().unwrap();
+    assert!(req_a.starts_with("GET /api/v1/sync/pull?since_seq=10&limit=500"));
+
+    // Server A's delayed response must NOT have advanced Server B's cursor, applied A's data,
+    // or stamped an error onto Server B's sync_state.
+    let st_after_a = store.get_sync_state().unwrap();
+    assert_eq!(st_after_a.server_url.as_deref(), Some(url_b.as_str()));
+    assert_eq!(st_after_a.last_synced_seq, 0);
+    assert_eq!(st_after_a.last_sync_error, None);
+    assert!(store.get_account(&acc_from_a).unwrap().is_none());
+
+    // Now syncing with Server B starts from since_seq=0 and retrieves seq 17 cleanly.
+    let client_b = SyncClient::new(SyncClientConfig::from_store(&store).unwrap()).unwrap();
+    let rep_b = client_b.sync_now(&store, false).unwrap();
+    let reqs_b = handle_b.join().unwrap();
+    assert_eq!(reqs_b.len(), 1);
+    assert!(
+        reqs_b[0].starts_with("GET /api/v1/sync/pull?since_seq=0&limit=500"),
+        "first pull against Server B must start at 0: {}",
+        reqs_b[0]
+    );
+    assert_eq!(rep_b.pull.next_seq, 17);
+    assert!(store.get_account(&acc_from_b).unwrap().is_some());
+    assert_eq!(store.get_sync_state().unwrap().last_synced_seq, 17);
+
+    drop(store);
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+}

@@ -155,9 +155,41 @@ fn quick_add_transfer_amount_and_date_regressions() {
         "override resets after a successful save"
     );
 
-    // --- Shifting the date marks the override explicitly. ---
-    state.shift_quick_date(86_400_000);
+    // --- First shift with a stale untouched timestamp must shift from current time,
+    //     and a second shift must move relative to that already-overridden date. ---
+    state.quick_occurred_at = "2020-01-01T00:00:00.000Z".to_string();
+    state.quick_date_overridden = false;
+    state.shift_quick_date(-3_600_000);
     assert!(state.quick_date_overridden);
+    assert!(
+        !state.quick_occurred_at.starts_with("2019-12-31"),
+        "first shift must compute from current time, not stale launch time: {}",
+        state.quick_occurred_at
+    );
+    let after_first_shift = state.quick_occurred_at.clone();
+    state.shift_quick_date(-3_600_000);
+    let expected_second =
+        runecash_domain::shift_timestamp_ms(&after_first_shift, -3_600_000).unwrap();
+    assert_eq!(
+        state.quick_occurred_at, expected_second,
+        "second shift must advance from the already-overridden timestamp"
+    );
+
+    // --- Changing sync settings is blocked while a sync is in flight. ---
+    state.sync_url_edit.text = "https://server-a.example.com".to_string();
+    state.sync_token_edit.text = "token-a".to_string();
+    assert!(state.save_sync_settings());
+    state.sync_in_flight = true;
+    state.sync_url_edit.text = "https://server-b.example.com".to_string();
+    assert!(
+        !state.save_sync_settings(),
+        "must not switch server URL while sync is in flight"
+    );
+    assert_eq!(
+        state.store.get_sync_state().unwrap().server_url.as_deref(),
+        Some("https://server-a.example.com")
+    );
+    state.sync_in_flight = false;
 
     // SAFETY: same single-threaded reasoning as above; restore the process env.
     unsafe {

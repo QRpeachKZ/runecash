@@ -7,7 +7,7 @@ use runecash_domain::{
     SyncPullChange, SyncPullResponse, SyncPushRequest, SyncPushResponse, SyncPushResultStatus,
     evaluate_clock_skew, now_utc_ms, now_utc_rfc3339_ms, validate_device_id,
 };
-use runecash_store::{Store, StoreError};
+use runecash_store::{Store, StoreError, SyncCycleToken};
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
@@ -208,13 +208,35 @@ impl SyncClient {
             .map_err(|e| SyncError::Parse(format!("health JSON: {e}")))
     }
 
+    fn verify_cycle_matches_client(&self, cycle: &SyncCycleToken) -> Result<(), SyncError> {
+        if let Some(ref configured_url) = cycle.server_url
+            && configured_url != &self.config.server_url
+        {
+            return Err(StoreError::SyncConfigChanged.into());
+        }
+        Ok(())
+    }
+
     /// Pushes all pending non-rejected outbox entries in batches of up to 500 items.
     /// Removes acknowledged items ONLY when `local_rev` matches; marks rejected items with error metadata.
     pub fn push_outbox(&self, store: &Store) -> Result<PushSummary, SyncError> {
+        let cycle = store.begin_sync_cycle()?;
+        self.verify_cycle_matches_client(&cycle)?;
+        self.push_outbox_with_cycle(store, &cycle)
+    }
+
+    fn push_outbox_with_cycle(
+        &self,
+        store: &Store,
+        cycle: &SyncCycleToken,
+    ) -> Result<PushSummary, SyncError> {
         let mut summary = PushSummary::default();
         let url = format!("{}/api/v1/sync/push", self.config.server_url);
 
         loop {
+            if store.sync_config_version()? != cycle.config_version {
+                return Err(StoreError::SyncConfigChanged.into());
+            }
             let batch = store.pending_outbox_batch(MAX_BATCH_ITEMS)?;
             if batch.is_empty() {
                 break;
@@ -302,7 +324,7 @@ impl SyncClient {
                 }
             }
 
-            let removed = store.finish_push_batch(&acked, &rejected)?;
+            let removed = store.finish_push_batch_for_cycle(cycle, &acked, &rejected)?;
             // A superseded item only converges via re-pull when its outbox row was actually
             // removed (local_rev matched). If the user edited the entity while the request
             // was in flight, the row survives with a newer local_rev and Pull LWW must keep
@@ -341,6 +363,17 @@ impl SyncClient {
         store: &Store,
         start_override: Option<i64>,
     ) -> Result<PullSummary, SyncError> {
+        let cycle = store.begin_sync_cycle()?;
+        self.verify_cycle_matches_client(&cycle)?;
+        self.pull_changes_with_cycle(store, &cycle, start_override)
+    }
+
+    fn pull_changes_with_cycle(
+        &self,
+        store: &Store,
+        cycle: &SyncCycleToken,
+        start_override: Option<i64>,
+    ) -> Result<PullSummary, SyncError> {
         let state = store.get_sync_state()?;
         let stored_cursor = state.last_synced_seq.max(0);
         let mut cursor = start_override.map(|s| s.max(0)).unwrap_or(stored_cursor);
@@ -351,6 +384,9 @@ impl SyncClient {
         let mut buffered: Vec<SyncPullChange> = Vec::new();
 
         let final_next_seq = loop {
+            if store.sync_config_version()? != cycle.config_version {
+                return Err(StoreError::SyncConfigChanged.into());
+            }
             let url = format!(
                 "{}/api/v1/sync/pull?since_seq={cursor}&limit={MAX_BATCH_ITEMS}",
                 self.config.server_url
@@ -387,7 +423,11 @@ impl SyncClient {
             cursor = next_seq;
         };
 
-        let stats = store.apply_pulled_changes(&buffered, final_next_seq.max(stored_cursor))?;
+        let stats = store.apply_pulled_changes_for_cycle(
+            cycle,
+            &buffered,
+            final_next_seq.max(stored_cursor),
+        )?;
         summary.applied += stats.applied;
         summary.kept_local_dirty += stats.kept_local_dirty;
         summary.next_seq = stats.next_seq;
@@ -398,6 +438,8 @@ impl SyncClient {
     /// Executes a complete Push -> Pull sync cycle (with optional offline bootstrap queueing)
     /// and updates `sync_state` including strict `> 60_000 ms` clock skew detection.
     pub fn sync_now(&self, store: &Store, bootstrap: bool) -> Result<SyncCycleReport, SyncError> {
+        let cycle = store.begin_sync_cycle()?;
+        self.verify_cycle_matches_client(&cycle)?;
         let sync_state = store.get_sync_state()?;
         if bootstrap || sync_state.last_synced_seq == 0 {
             // Queue local records on first connection so offline data merges cleanly via Push + Pull.
@@ -406,10 +448,16 @@ impl SyncClient {
             }
         }
 
-        let push = match self.push_outbox(store) {
+        let push = match self.push_outbox_with_cycle(store, &cycle) {
             Ok(p) => p,
             Err(e) => {
-                let _ = store.record_sync_outcome(None, None, None, Some(&e.to_string()));
+                let _ = store.record_sync_outcome_for_cycle(
+                    &cycle,
+                    None,
+                    None,
+                    None,
+                    Some(&e.to_string()),
+                );
                 return Err(e);
             }
         };
@@ -423,10 +471,16 @@ impl SyncClient {
             }
             _ => None,
         };
-        let pull = match self.pull_changes_from(store, pull_start) {
+        let pull = match self.pull_changes_with_cycle(store, &cycle, pull_start) {
             Ok(p) => p,
             Err(e) => {
-                let _ = store.record_sync_outcome(None, None, None, Some(&e.to_string()));
+                let _ = store.record_sync_outcome_for_cycle(
+                    &cycle,
+                    None,
+                    None,
+                    None,
+                    Some(&e.to_string()),
+                );
                 return Err(e);
             }
         };
@@ -443,7 +497,8 @@ impl SyncClient {
             None => (0, false),
         };
 
-        store.record_sync_outcome(
+        store.record_sync_outcome_for_cycle(
+            &cycle,
             Some(&synced_at),
             Some(clock_skew_ms),
             Some(clock_skew_warning),

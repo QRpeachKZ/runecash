@@ -668,7 +668,8 @@ impl AppState {
     }
 
     pub fn shift_quick_date(&mut self, delta_ms: i64) {
-        if let Ok(next) = shift_timestamp_ms(&self.quick_occurred_at, delta_ms) {
+        let base = self.effective_occurred_at();
+        if let Ok(next) = shift_timestamp_ms(&base, delta_ms) {
             self.quick_occurred_at = next;
             self.quick_date_overridden = true;
         }
@@ -1065,6 +1066,13 @@ impl AppState {
     }
 
     pub fn save_sync_settings(&mut self) -> bool {
+        if self.sync_in_flight {
+            self.set_toast(
+                "Wait for current sync to finish before changing settings",
+                true,
+            );
+            return false;
+        }
         let url = self.sync_url_edit.text.trim().to_string();
         let token = self.sync_token_edit.text.trim().to_string();
         let device = self.sync_device_edit.text.trim().to_string();

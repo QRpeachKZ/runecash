@@ -6,10 +6,12 @@ use runecash_domain::{
     SyncPullChange, Transaction, TransactionStatus, TransactionType, new_uuidv7,
     validate_device_id, validate_timestamp, validate_transfer_pair,
 };
-use rusqlite::{Connection, OptionalExtension, Transaction as SqlTx, params};
+use rusqlite::{Connection, OptionalExtension, Transaction as SqlTx, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::migrations::apply_migrations;
+
+const PREF_SYNC_CONFIG_VERSION: &str = "sync_config_version";
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -17,6 +19,7 @@ pub enum StoreError {
     Sqlite(rusqlite::Error),
     Json(serde_json::Error),
     NotFound(String),
+    SyncConfigChanged,
 }
 
 impl StoreError {
@@ -35,6 +38,10 @@ impl fmt::Display for StoreError {
             Self::Sqlite(e) => write!(f, "SQLite error: {e}"),
             Self::Json(e) => write!(f, "JSON error: {e}"),
             Self::NotFound(m) => write!(f, "Not found: {m}"),
+            Self::SyncConfigChanged => write!(
+                f,
+                "Sync server configuration changed while sync was in flight"
+            ),
         }
     }
 }
@@ -102,6 +109,16 @@ pub struct PullApplyStats {
     pub applied: usize,
     pub kept_local_dirty: usize,
     pub next_seq: i64,
+}
+
+/// Captures the sync server identity and monotonic configuration version at the start of a
+/// sync cycle. Passing it to push-ack, pull-apply, and outcome-recording writes ensures a
+/// delayed response from an old server cannot overwrite a reset cursor or pollute the new
+/// server's state after switching `server_url`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncCycleToken {
+    pub config_version: i64,
+    pub server_url: Option<String>,
 }
 
 pub struct Store {
@@ -535,6 +552,26 @@ impl Store {
         Ok(entries)
     }
 
+    /// Captures the active sync target and monotonic config version at the start of a sync cycle.
+    pub fn begin_sync_cycle(&self) -> Result<SyncCycleToken, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let config_version = read_sync_config_version_tx(&tx)?;
+        let server_url: Option<String> =
+            tx.query_row("SELECT server_url FROM sync_state WHERE id = 1", [], |r| {
+                r.get(0)
+            })?;
+        Ok(SyncCycleToken {
+            config_version,
+            server_url,
+        })
+    }
+
+    /// Returns the monotonic configuration version bumped on every `server_url` switch.
+    pub fn sync_config_version(&self) -> Result<i64, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        read_sync_config_version_tx(&tx)
+    }
+
     /// Removes acknowledged items ONLY when `local_rev` still matches (protecting concurrent edits),
     /// and marks rejected items with their error code without silently dropping them.
     pub fn finish_push_batch(
@@ -542,7 +579,30 @@ impl Store {
         acked: &[(SyncEntityType, String, i64)],
         rejected: &[(SyncEntityType, String, i64, String, Option<String>)],
     ) -> Result<usize, StoreError> {
-        let tx = self.conn.unchecked_transaction()?;
+        self.finish_push_batch_inner(None, acked, rejected)
+    }
+
+    /// Like `finish_push_batch`, but verifies inside the same `IMMEDIATE` SQLite write
+    /// transaction that the sync server configuration has not changed since `token` was issued.
+    pub fn finish_push_batch_for_cycle(
+        &self,
+        token: &SyncCycleToken,
+        acked: &[(SyncEntityType, String, i64)],
+        rejected: &[(SyncEntityType, String, i64, String, Option<String>)],
+    ) -> Result<usize, StoreError> {
+        self.finish_push_batch_inner(Some(token), acked, rejected)
+    }
+
+    fn finish_push_batch_inner(
+        &self,
+        token: Option<&SyncCycleToken>,
+        acked: &[(SyncEntityType, String, i64)],
+        rejected: &[(SyncEntityType, String, i64, String, Option<String>)],
+    ) -> Result<usize, StoreError> {
+        let tx = SqlTx::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        if let Some(tok) = token {
+            verify_sync_cycle_tx(&tx, tok)?;
+        }
         let mut removed = 0usize;
         for (etype, eid, local_rev) in acked {
             removed += tx.execute(
@@ -565,41 +625,8 @@ impl Store {
     /// Queues every local entity (accounts, categories, transactions, including tombstones) into
     /// `sync_outbox` for offline-to-VPS bootstrap per `contracts/sync-protocol.md` § 7.
     pub fn queue_all_for_bootstrap(&self) -> Result<usize, StoreError> {
-        let tx = self.conn.unchecked_transaction()?;
-        let mut count = 0usize;
-        {
-            let mut stmt = tx.prepare("SELECT id, updated_at FROM accounts")?;
-            let rows: Vec<(String, String)> = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<Result<_, _>>()?;
-            for (id, upd) in rows {
-                enqueue_outbox_tx(&tx, SyncEntityType::Account, &id, &upd)?;
-                count += 1;
-            }
-        }
-        {
-            let mut stmt = tx.prepare(
-                "SELECT id, updated_at FROM categories
-                 ORDER BY (parent_id IS NOT NULL) ASC, id ASC",
-            )?;
-            let rows: Vec<(String, String)> = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<Result<_, _>>()?;
-            for (id, upd) in rows {
-                enqueue_outbox_tx(&tx, SyncEntityType::Category, &id, &upd)?;
-                count += 1;
-            }
-        }
-        {
-            let mut stmt = tx.prepare("SELECT id, updated_at FROM transactions")?;
-            let rows: Vec<(String, String)> = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<Result<_, _>>()?;
-            for (id, upd) in rows {
-                enqueue_outbox_tx(&tx, SyncEntityType::Transaction, &id, &upd)?;
-                count += 1;
-            }
-        }
+        let tx = SqlTx::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let count = queue_all_for_bootstrap_tx(&tx)?;
         tx.commit()?;
         Ok(count)
     }
@@ -611,10 +638,34 @@ impl Store {
         changes: &[SyncPullChange],
         next_seq: i64,
     ) -> Result<PullApplyStats, StoreError> {
+        self.apply_pulled_changes_inner(None, changes, next_seq)
+    }
+
+    /// Like `apply_pulled_changes`, but verifies inside the same `IMMEDIATE` SQLite write
+    /// transaction that the sync server configuration still matches `token` before applying
+    /// changes or advancing `last_synced_seq`.
+    pub fn apply_pulled_changes_for_cycle(
+        &self,
+        token: &SyncCycleToken,
+        changes: &[SyncPullChange],
+        next_seq: i64,
+    ) -> Result<PullApplyStats, StoreError> {
+        self.apply_pulled_changes_inner(Some(token), changes, next_seq)
+    }
+
+    fn apply_pulled_changes_inner(
+        &self,
+        token: Option<&SyncCycleToken>,
+        changes: &[SyncPullChange],
+        next_seq: i64,
+    ) -> Result<PullApplyStats, StoreError> {
         let mut ordered: Vec<&SyncPullChange> = changes.iter().collect();
         ordered.sort_by_key(|c| (c.payload.topological_tier(), c.server_seq));
 
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = SqlTx::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        if let Some(tok) = token {
+            verify_sync_cycle_tx(&tx, tok)?;
+        }
         let mut stats = PullApplyStats {
             next_seq,
             ..Default::default()
@@ -755,8 +806,6 @@ impl Store {
     ) -> Result<SyncState, StoreError> {
         if let Some(did) = device_id {
             validate_device_id(did)?;
-            self.conn
-                .execute("UPDATE sync_state SET device_id = ?1 WHERE id = 1", [did])?;
         }
         let clean_url = server_url
             .map(|u| u.trim().trim_end_matches('/').to_string())
@@ -764,23 +813,38 @@ impl Store {
         let clean_token = auth_token
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty());
-        let current = self.get_sync_state()?;
+        let sql_tx = SqlTx::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        if let Some(did) = device_id {
+            sql_tx.execute("UPDATE sync_state SET device_id = ?1 WHERE id = 1", [did])?;
+        }
+        let current_url: Option<String> =
+            sql_tx.query_row("SELECT server_url FROM sync_state WHERE id = 1", [], |r| {
+                r.get(0)
+            })?;
         // `last_synced_seq` is a sequence in the server's database, so it is only
-        // meaningful for the server it was earned on. Switching the URL starts a new
-        // sync relationship: pull from 0 and re-queue every local entity for bootstrap.
-        let url_changed = current.server_url.as_deref() != clean_url.as_deref();
-        let sql_tx = self.conn.unchecked_transaction()?;
+        // meaningful for the server it was earned on. Switching the URL atomically resets
+        // the cursor, bumps `sync_config_version` (invalidating any in-flight sync against
+        // the previous server), and re-queues every local entity for bootstrap.
+        let url_changed = current_url.as_deref() != clean_url.as_deref();
         sql_tx.execute(
             "UPDATE sync_state SET server_url = ?1, auth_token = ?2 WHERE id = 1",
             params![clean_url, clean_token],
         )?;
         if url_changed {
-            sql_tx.execute("UPDATE sync_state SET last_synced_seq = 0 WHERE id = 1", [])?;
+            sql_tx.execute(
+                "UPDATE sync_state
+                 SET last_synced_seq = 0,
+                     clock_skew_warning = 0,
+                     last_clock_skew_ms = 0,
+                     last_sync_at = NULL,
+                     last_sync_error = NULL
+                 WHERE id = 1",
+                [],
+            )?;
+            bump_sync_config_version_tx(&sql_tx)?;
+            queue_all_for_bootstrap_tx(&sql_tx)?;
         }
         sql_tx.commit()?;
-        if url_changed {
-            self.queue_all_for_bootstrap()?;
-        }
         self.get_sync_state()
     }
 
@@ -791,21 +855,63 @@ impl Store {
         clock_skew_warning: Option<bool>,
         last_sync_error: Option<&str>,
     ) -> Result<(), StoreError> {
+        self.record_sync_outcome_inner(
+            None,
+            last_sync_at,
+            clock_skew_ms,
+            clock_skew_warning,
+            last_sync_error,
+        )
+    }
+
+    /// Like `record_sync_outcome`, but fails with `SyncConfigChanged` if the server URL
+    /// changed since `token` was captured so a stale cycle cannot stamp the new server's state.
+    pub fn record_sync_outcome_for_cycle(
+        &self,
+        token: &SyncCycleToken,
+        last_sync_at: Option<&str>,
+        clock_skew_ms: Option<u64>,
+        clock_skew_warning: Option<bool>,
+        last_sync_error: Option<&str>,
+    ) -> Result<(), StoreError> {
+        self.record_sync_outcome_inner(
+            Some(token),
+            last_sync_at,
+            clock_skew_ms,
+            clock_skew_warning,
+            last_sync_error,
+        )
+    }
+
+    fn record_sync_outcome_inner(
+        &self,
+        token: Option<&SyncCycleToken>,
+        last_sync_at: Option<&str>,
+        clock_skew_ms: Option<u64>,
+        clock_skew_warning: Option<bool>,
+        last_sync_error: Option<&str>,
+    ) -> Result<(), StoreError> {
         if let Some(ts) = last_sync_at {
             validate_timestamp(ts)?;
-            self.conn
-                .execute("UPDATE sync_state SET last_sync_at = ?1 WHERE id = 1", [ts])?;
+        }
+        let tx = SqlTx::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        if let Some(tok) = token {
+            verify_sync_cycle_tx(&tx, tok)?;
+        }
+        if let Some(ts) = last_sync_at {
+            tx.execute("UPDATE sync_state SET last_sync_at = ?1 WHERE id = 1", [ts])?;
         }
         if let (Some(ms), Some(warn)) = (clock_skew_ms, clock_skew_warning) {
-            self.conn.execute(
+            tx.execute(
                 "UPDATE sync_state SET last_clock_skew_ms = ?1, clock_skew_warning = ?2 WHERE id = 1",
                 params![ms as i64, if warn { 1i64 } else { 0i64 }],
             )?;
         }
-        self.conn.execute(
+        tx.execute(
             "UPDATE sync_state SET last_sync_error = ?1 WHERE id = 1",
             [last_sync_error],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -835,6 +941,77 @@ impl Store {
 // ============================================================================
 // Internal SQL Transaction Helpers
 // ============================================================================
+
+fn read_sync_config_version_tx(tx: &SqlTx<'_>) -> Result<i64, StoreError> {
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT value FROM app_prefs WHERE key = ?1",
+            [PREF_SYNC_CONFIG_VERSION],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(raw.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0))
+}
+
+fn bump_sync_config_version_tx(tx: &SqlTx<'_>) -> Result<i64, StoreError> {
+    let next = read_sync_config_version_tx(tx)?.saturating_add(1);
+    tx.execute(
+        "INSERT INTO app_prefs (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![PREF_SYNC_CONFIG_VERSION, next.to_string()],
+    )?;
+    Ok(next)
+}
+
+fn verify_sync_cycle_tx(tx: &SqlTx<'_>, token: &SyncCycleToken) -> Result<(), StoreError> {
+    let current_version = read_sync_config_version_tx(tx)?;
+    let current_url: Option<String> =
+        tx.query_row("SELECT server_url FROM sync_state WHERE id = 1", [], |r| {
+            r.get(0)
+        })?;
+    if current_version != token.config_version || current_url != token.server_url {
+        return Err(StoreError::SyncConfigChanged);
+    }
+    Ok(())
+}
+
+fn queue_all_for_bootstrap_tx(tx: &SqlTx<'_>) -> Result<usize, StoreError> {
+    let mut count = 0usize;
+    {
+        let mut stmt = tx.prepare("SELECT id, updated_at FROM accounts")?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        for (id, upd) in rows {
+            enqueue_outbox_tx(tx, SyncEntityType::Account, &id, &upd)?;
+            count += 1;
+        }
+    }
+    {
+        let mut stmt = tx.prepare(
+            "SELECT id, updated_at FROM categories
+             ORDER BY (parent_id IS NOT NULL) ASC, id ASC",
+        )?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        for (id, upd) in rows {
+            enqueue_outbox_tx(tx, SyncEntityType::Category, &id, &upd)?;
+            count += 1;
+        }
+    }
+    {
+        let mut stmt = tx.prepare("SELECT id, updated_at FROM transactions")?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        for (id, upd) in rows {
+            enqueue_outbox_tx(tx, SyncEntityType::Transaction, &id, &upd)?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
 
 pub(crate) fn upsert_account_tx(tx: &SqlTx<'_>, acc: &Account) -> Result<(), StoreError> {
     tx.execute(
