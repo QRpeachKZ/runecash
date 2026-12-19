@@ -1,0 +1,4408 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="system">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>RuneCash — Interactive Prototype</title>
+  <style>
+    /* ==========================================================================
+       DESIGN TOKENS & THEMES (System / Light / Dark)
+       ========================================================================== */
+    :root {
+      color-scheme: light;
+      --control-h: 44px;
+      --control-radius: 12px;
+      --spring: cubic-bezier(0.22, 1, 0.36, 1);
+
+      --studio-bg: #eef0f4;
+      --phone-shadow: 0 24px 64px rgba(15, 23, 42, 0.14), 0 4px 16px rgba(15, 23, 42, 0.06);
+      --phone-border: rgba(15, 23, 42, 0.08);
+
+      --bg-canvas: #ffffff;
+      --bg-surface: #f5f6f8;
+      --bg-elevated: #eceef2;
+      --bg-key: #f5f6f8;
+      --bg-key-op: #e8ebf0;
+      --bg-key-active: #dfe3ea;
+
+      --text-primary: #111318;
+      --text-secondary: #68707d;
+      --text-muted: #98a0ad;
+
+      --border-subtle: rgba(17, 19, 24, 0.08);
+      --border-strong: rgba(17, 19, 24, 0.16);
+
+      --accent-expense: #e04f44;
+      --accent-expense-soft: rgba(224, 79, 68, 0.11);
+      --accent-income: #169c65;
+      --accent-income-soft: rgba(22, 156, 101, 0.12);
+      --accent-draft: #d97706;
+      --accent-draft-soft: rgba(217, 119, 6, 0.13);
+      --accent-agent: #6366f1;
+      --accent-agent-soft: rgba(99, 102, 241, 0.12);
+
+      --backdrop: rgba(10, 12, 16, 0.45);
+    }
+
+    [data-theme="dark"] {
+      color-scheme: dark;
+      --studio-bg: #090a0d;
+      --phone-shadow: 0 28px 72px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.06);
+      --phone-border: rgba(255, 255, 255, 0.09);
+
+      --bg-canvas: #111317;
+      --bg-surface: #191c22;
+      --bg-elevated: #232730;
+      --bg-key: #1a1d24;
+      --bg-key-op: #242832;
+      --bg-key-active: #2e3440;
+
+      --text-primary: #f3f5f8;
+      --text-secondary: #98a1b0;
+      --text-muted: #646c7a;
+
+      --border-subtle: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.16);
+
+      --accent-expense: #f2645a;
+      --accent-expense-soft: rgba(242, 100, 90, 0.15);
+      --accent-income: #27c07d;
+      --accent-income-soft: rgba(39, 192, 125, 0.15);
+      --accent-draft: #f59e0b;
+      --accent-draft-soft: rgba(245, 158, 11, 0.16);
+      --accent-agent: #818cf8;
+      --accent-agent-soft: rgba(129, 140, 248, 0.16);
+
+      --backdrop: rgba(0, 0, 0, 0.65);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      [data-theme="system"] {
+        color-scheme: dark;
+        --studio-bg: #090a0d;
+        --phone-shadow: 0 28px 72px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.06);
+        --phone-border: rgba(255, 255, 255, 0.09);
+
+        --bg-canvas: #111317;
+        --bg-surface: #191c22;
+        --bg-elevated: #232730;
+        --bg-key: #1a1d24;
+        --bg-key-op: #242832;
+        --bg-key-active: #2e3440;
+
+        --text-primary: #f3f5f8;
+        --text-secondary: #98a1b0;
+        --text-muted: #646c7a;
+
+        --border-subtle: rgba(255, 255, 255, 0.08);
+        --border-strong: rgba(255, 255, 255, 0.16);
+
+        --accent-expense: #f2645a;
+        --accent-expense-soft: rgba(242, 100, 90, 0.15);
+        --accent-income: #27c07d;
+        --accent-income-soft: rgba(39, 192, 125, 0.15);
+        --accent-draft: #f59e0b;
+        --accent-draft-soft: rgba(245, 158, 11, 0.16);
+        --accent-agent: #818cf8;
+        --accent-agent-soft: rgba(129, 140, 248, 0.16);
+
+        --backdrop: rgba(0, 0, 0, 0.65);
+      }
+    }
+
+    /* ==========================================================================
+       RESET & BASE
+       ========================================================================== */
+    *, *::before, *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    button {
+      font: inherit;
+      color: inherit;
+      background: none;
+      border: none;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      user-select: none;
+    }
+
+    input, select {
+      font: inherit;
+      color: inherit;
+    }
+
+    html, body {
+      height: 100%;
+      width: 100%;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", Roboto, sans-serif;
+      background: var(--studio-bg);
+      color: var(--text-primary);
+      overflow: hidden;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .tabular {
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* ==========================================================================
+       STUDIO & MOBILE VIEWPORT FRAME
+       ========================================================================== */
+    .studio {
+      width: 100%;
+      height: 100dvh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+
+    .phone-frame {
+      position: relative;
+      width: 100%;
+      max-width: 420px;
+      height: min(840px, calc(100dvh - 32px));
+      background: var(--bg-canvas);
+      border-radius: 36px;
+      border: 1px solid var(--phone-border);
+      box-shadow: var(--phone-shadow);
+      overflow: hidden;
+      overflow: clip;
+      display: flex;
+      flex-direction: column;
+    }
+
+    @media (max-width: 480px) {
+      .studio { padding: 0; }
+      .phone-frame {
+        max-width: 100%;
+        height: 100dvh;
+        border-radius: 0;
+        border: none;
+        box-shadow: none;
+      }
+    }
+
+    /* ==========================================================================
+       MAIN SCREEN LAYOUT (3 NON-CONFLICTING ZONES)
+       ========================================================================== */
+    .main-view {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      height: 100%;
+      overflow: hidden;
+      overflow: clip;
+    }
+
+    /* Top Bar */
+    .top-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 16px 8px;
+      flex-shrink: 0;
+    }
+
+    .icon-circle-btn {
+      width: 40px;
+      height: 40px;
+      border-radius: 50%;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-primary);
+      transition: transform 0.15s var(--spring), background 0.15s ease;
+    }
+
+    .icon-circle-btn:hover { background: var(--bg-elevated); }
+    .icon-circle-btn:active { transform: scale(0.93); }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-secondary);
+    }
+
+    .status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--accent-income);
+      box-shadow: 0 0 0 3px var(--accent-income-soft);
+    }
+
+    /* ZONE 1: Account Card Carousel */
+    .zone-account {
+      padding: 4px 16px 10px;
+      flex-shrink: 0;
+      touch-action: pan-y;
+      user-select: none;
+    }
+
+    .account-card {
+      position: relative;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: 20px;
+      padding: 14px 16px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      cursor: grab;
+      transition: transform 0.24s var(--spring), opacity 0.2s ease;
+    }
+
+    .account-card:active { cursor: grabbing; }
+
+    .account-card-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .account-meta {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .account-name {
+      font-size: 15px;
+      font-weight: 600;
+      color: var(--text-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .currency-badge {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      padding: 2px 7px;
+      border-radius: 6px;
+      background: var(--bg-elevated);
+      color: var(--text-secondary);
+    }
+
+    .account-nav {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .chevron-btn {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      color: var(--text-secondary);
+      transition: background 0.15s ease, color 0.15s ease;
+    }
+
+    .chevron-btn:hover {
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+    }
+
+    .account-balance {
+      font-size: 26px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--text-primary);
+      line-height: 1.15;
+    }
+
+    .account-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-top: 2px;
+    }
+
+    .swipe-hint {
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    .account-dots {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--border-strong);
+      transition: width 0.2s var(--spring), background 0.2s ease;
+    }
+
+    .dot.active {
+      width: 16px;
+      background: var(--text-primary);
+    }
+
+    /* ZONE 2: Type Toggle, Formula/Amount, Autofill, Note & Categories */
+    .zone-entry {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 6px 16px 10px;
+      min-height: 0;
+      touch-action: pan-y;
+      user-select: none;
+    }
+
+    .type-row {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .type-toggle {
+      display: inline-grid;
+      grid-template-columns: 1fr 1fr;
+      padding: 3px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: 12px;
+      width: 210px;
+    }
+
+    .type-btn {
+      height: 32px;
+      border-radius: 9px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      transition: all 0.2s var(--spring);
+    }
+
+    .type-btn.active-expense {
+      background: var(--accent-expense-soft);
+      color: var(--accent-expense);
+    }
+
+    .type-btn.active-income {
+      background: var(--accent-income-soft);
+      color: var(--accent-income);
+    }
+
+    .amount-block {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 8px 0 4px;
+      min-height: 76px;
+    }
+
+    .formula-line {
+      font-size: 14px;
+      font-weight: 500;
+      color: var(--text-muted);
+      min-height: 20px;
+      letter-spacing: 0.01em;
+    }
+
+    .amount-value {
+      font-size: 40px;
+      font-weight: 700;
+      letter-spacing: -0.03em;
+      line-height: 1.1;
+      transition: color 0.2s ease;
+    }
+
+    .amount-value.is-expense { color: var(--accent-expense); }
+    .amount-value.is-income { color: var(--accent-income); }
+    .amount-value.is-zero { color: var(--text-muted); }
+
+    .meta-row {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      min-height: 32px;
+      margin-bottom: 6px;
+    }
+
+    .autofill-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px dashed var(--accent-income);
+      background: var(--accent-income-soft);
+      color: var(--accent-income);
+      font-size: 12px;
+      font-weight: 600;
+    }
+
+    .autofill-chip.expense-tone {
+      border-color: var(--accent-expense);
+      background: var(--accent-expense-soft);
+      color: var(--accent-expense);
+    }
+
+    .autofill-clear {
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      font-size: 12px;
+      line-height: 1;
+      opacity: 0.8;
+    }
+
+    .autofill-clear:hover { opacity: 1; background: rgba(0, 0, 0, 0.1); }
+
+    .note-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 5px 12px;
+      border-radius: 999px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-secondary);
+      font-size: 12px;
+      font-weight: 500;
+      max-width: 240px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .note-pill.has-note {
+      color: var(--text-primary);
+      border-color: var(--border-strong);
+    }
+
+    .note-input-inline {
+      height: 32px;
+      width: 220px;
+      padding: 0 12px;
+      border-radius: 999px;
+      border: 1px solid var(--text-primary);
+      background: var(--bg-surface);
+      color: var(--text-primary);
+      font-size: 13px;
+      outline: none;
+    }
+
+    /* 2-Level Category Selector */
+    .cat-section {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      touch-action: pan-x;
+    }
+
+    .cat-row-wrap {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+
+    .cat-search-btn {
+      flex-shrink: 0;
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-secondary);
+      transition: all 0.15s var(--spring);
+    }
+
+    .cat-search-btn:hover {
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+    }
+
+    .cat-search-btn:active {
+      transform: scale(0.93);
+    }
+
+    .cat-carousel-wrap {
+      position: relative;
+      flex: 1;
+      min-width: 0;
+      margin-right: -16px;
+      overflow: hidden;
+    }
+
+    .cat-carousel-wrap.full-bleed {
+      margin-left: -16px;
+    }
+
+    .cat-carousel-wrap::before,
+    .cat-carousel-wrap::after {
+      content: "";
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      width: 18px;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.18s ease;
+      z-index: 2;
+    }
+
+    .cat-carousel-wrap::before {
+      left: 0;
+      background: linear-gradient(to right, var(--bg-canvas), transparent);
+    }
+
+    .cat-carousel-wrap::after {
+      right: 0;
+      background: linear-gradient(to left, var(--bg-canvas) 10%, transparent);
+    }
+
+    .cat-carousel-wrap.has-more-left::before { opacity: 1; }
+    .cat-carousel-wrap.has-more-right::after { opacity: 1; }
+
+    .cat-strip {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      overflow-x: auto;
+      scrollbar-width: none;
+      -webkit-overflow-scrolling: touch;
+      overscroll-behavior-x: contain;
+      padding: 2px 16px 2px 0;
+      cursor: grab;
+    }
+
+    .cat-carousel-wrap.full-bleed .cat-strip {
+      padding-left: 16px;
+    }
+
+    .cat-strip.is-dragging {
+      cursor: grabbing;
+    }
+
+    .cat-strip::-webkit-scrollbar { display: none; }
+
+    /* Category Picker Modal */
+    .cat-picker-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-height: 52vh;
+      overflow-y: auto;
+      padding-right: 2px;
+    }
+
+    .cat-picker-group {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: 14px;
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .cat-picker-root {
+      width: 100%;
+      min-height: 36px;
+      padding: 6px 10px;
+      border-radius: 10px;
+      justify-content: space-between;
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text-primary);
+      text-align: left;
+      transition: background 0.14s ease, color 0.14s ease;
+    }
+
+    .cat-picker-root:hover { background: var(--bg-elevated); }
+
+    .cat-picker-root.selected-expense {
+      background: var(--accent-expense);
+      color: #ffffff;
+    }
+
+    .cat-picker-root.selected-income {
+      background: var(--accent-income);
+      color: #ffffff;
+    }
+
+    .cat-picker-sub-wrap {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding: 0 4px 2px;
+    }
+
+    .cat-picker-sub {
+      height: 30px;
+      padding: 0 11px;
+      border-radius: 8px;
+      background: var(--bg-canvas);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-secondary);
+      font-size: 12px;
+      font-weight: 500;
+      transition: all 0.14s ease;
+    }
+
+    .cat-picker-sub:hover {
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+    }
+
+    .cat-picker-sub.selected-expense {
+      background: var(--accent-expense-soft);
+      border-color: var(--accent-expense);
+      color: var(--accent-expense);
+      font-weight: 600;
+    }
+
+    .cat-picker-sub.selected-income {
+      background: var(--accent-income-soft);
+      border-color: var(--accent-income);
+      color: var(--accent-income);
+      font-weight: 600;
+    }
+
+    .cat-picker-match {
+      width: 100%;
+      min-height: 44px;
+      padding: 8px 12px;
+      border-radius: 12px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      justify-content: space-between;
+      text-align: left;
+      gap: 8px;
+      transition: all 0.14s ease;
+    }
+
+    .cat-picker-match:hover,
+    .cat-picker-match.is-highlighted {
+      background: var(--bg-elevated);
+      border-color: var(--border-strong);
+    }
+
+    .cat-picker-match-main {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+
+    .cat-picker-match-title {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .cat-picker-match-sub {
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+
+    .cat-chip,
+    .subcat-chip {
+      flex-shrink: 0;
+      height: 34px;
+      padding: 0 13px;
+      border-radius: 10px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-primary);
+      font-size: 13px;
+      font-weight: 500;
+      white-space: nowrap;
+      transition: all 0.16s var(--spring);
+    }
+
+    .subcat-chip {
+      height: 30px;
+      padding: 0 11px;
+      border-radius: 9px;
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+
+    .cat-chip:hover,
+    .subcat-chip:hover {
+      background: var(--bg-elevated);
+    }
+
+    .cat-chip.selected-expense {
+      background: var(--accent-expense);
+      border-color: var(--accent-expense);
+      color: #ffffff;
+      font-weight: 600;
+    }
+
+    .cat-chip.selected-income {
+      background: var(--accent-income);
+      border-color: var(--accent-income);
+      color: #ffffff;
+      font-weight: 600;
+    }
+
+    .subcat-chip.selected-expense {
+      background: var(--accent-expense-soft);
+      border-color: var(--accent-expense);
+      color: var(--accent-expense);
+      font-weight: 600;
+    }
+
+    .subcat-chip.selected-income {
+      background: var(--accent-income-soft);
+      border-color: var(--accent-income);
+      color: var(--accent-income);
+      font-weight: 600;
+    }
+
+    /* ZONE 3: Fixed Calculator Keypad */
+    .zone-keypad {
+      padding: 10px 16px 16px;
+      border-top: 1px solid var(--border-subtle);
+      background: var(--bg-canvas);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .calc-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 8px;
+    }
+
+    .calc-key {
+      height: 50px;
+      border-radius: 14px;
+      background: var(--bg-key);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-primary);
+      font-size: 20px;
+      font-weight: 500;
+      font-variant-numeric: tabular-nums;
+      transition: transform 0.1s ease, background 0.12s ease;
+    }
+
+    .calc-key.op {
+      background: var(--bg-key-op);
+      color: var(--text-secondary);
+      font-size: 22px;
+      font-weight: 600;
+    }
+
+    .calc-key:active {
+      transform: scale(0.95);
+      background: var(--bg-key-active);
+    }
+
+    .action-row {
+      display: grid;
+      grid-template-columns: 1fr 1.2fr;
+      gap: 8px;
+      margin-top: 2px;
+    }
+
+    .date-pill-btn {
+      height: 48px;
+      padding: 0 12px;
+      border-radius: 14px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-primary);
+      font-size: 13px;
+      font-weight: 600;
+      gap: 7px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      transition: background 0.15s ease, transform 0.1s ease;
+    }
+
+    .date-pill-btn:hover { background: var(--bg-elevated); }
+    .date-pill-btn:active { transform: scale(0.98); }
+
+    .submit-btn {
+      height: 48px;
+      padding: 0 16px;
+      border-radius: 14px;
+      font-size: 15px;
+      font-weight: 700;
+      color: #ffffff;
+      transition: transform 0.12s var(--spring), opacity 0.18s ease, background 0.2s ease;
+    }
+
+    .submit-btn.expense { background: var(--accent-expense); }
+    .submit-btn.income { background: var(--accent-income); }
+    .submit-btn:active:not(:disabled) { transform: scale(0.98); }
+    .submit-btn:disabled {
+      opacity: 0.38;
+      cursor: not-allowed;
+    }
+
+    /* ==========================================================================
+       SLIDE-OVER SCREENS (HISTORY, SETTINGS, CATEGORIES, ACCOUNTS)
+       ========================================================================== */
+    .slide-screen {
+      position: absolute;
+      inset: 0;
+      background: var(--bg-canvas);
+      z-index: 30;
+      display: flex;
+      flex-direction: column;
+      transform: translateX(100%);
+      visibility: hidden;
+      transition: transform 0.28s var(--spring), visibility 0s linear 0.28s;
+      pointer-events: none;
+    }
+
+    .slide-screen.open {
+      transform: translateX(0);
+      visibility: visible;
+      transition: transform 0.28s var(--spring), visibility 0s linear 0s;
+      pointer-events: auto;
+    }
+
+    .slide-screen.level-2 {
+      z-index: 40;
+    }
+
+    .screen-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 16px 10px;
+      border-bottom: 1px solid var(--border-subtle);
+      flex-shrink: 0;
+      position: relative;
+    }
+
+    .screen-header-left,
+    .screen-header-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      position: relative;
+    }
+
+    .screen-title {
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+
+    .screen-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 14px 16px 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    /* History Dropdown & Search */
+    .dropdown-menu {
+      position: absolute;
+      top: 46px;
+      right: 0;
+      min-width: 170px;
+      background: var(--bg-canvas);
+      border: 1px solid var(--border-strong);
+      border-radius: 14px;
+      padding: 6px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.22);
+      z-index: 50;
+      opacity: 0;
+      transform: translateY(-6px) scale(0.97);
+      pointer-events: none;
+      transition: all 0.16s var(--spring);
+    }
+
+    .dropdown-menu.open {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+      pointer-events: auto;
+    }
+
+    .dropdown-item {
+      width: 100%;
+      height: 40px;
+      padding: 0 10px;
+      border-radius: 10px;
+      justify-content: space-between;
+      font-size: 14px;
+      font-weight: 500;
+      color: var(--text-primary);
+    }
+
+    .dropdown-item:hover { background: var(--bg-elevated); }
+
+    .dropdown-item-left {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .filter-badge {
+      min-width: 20px;
+      height: 20px;
+      padding: 0 6px;
+      border-radius: 999px;
+      background: var(--text-primary);
+      color: var(--bg-canvas);
+      font-size: 11px;
+      font-weight: 700;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .search-bar-wrap {
+      padding: 0 16px;
+      max-height: 0;
+      overflow: hidden;
+      opacity: 0;
+      transition: max-height 0.2s var(--spring), opacity 0.18s ease, padding 0.2s ease;
+      flex-shrink: 0;
+    }
+
+    .search-bar-wrap.open {
+      padding: 10px 16px 2px;
+      max-height: 64px;
+      opacity: 1;
+    }
+
+    /* Period Selector & Currency Summary */
+    .period-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: 14px;
+      padding: 4px;
+    }
+
+    .period-step-btn {
+      width: 36px;
+      height: 36px;
+      border-radius: 10px;
+      color: var(--text-secondary);
+      font-size: 18px;
+      transition: background 0.14s ease, color 0.14s ease, opacity 0.14s ease;
+    }
+
+    .period-step-btn:hover:not(:disabled) {
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+    }
+
+    .period-step-btn:disabled {
+      opacity: 0.3;
+      cursor: not-allowed;
+    }
+
+    .period-label-btn {
+      flex: 1;
+      height: 36px;
+      border-radius: 10px;
+      gap: 6px;
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .period-label-btn:hover { background: var(--bg-elevated); }
+
+    .currency-summary-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .currency-summary-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: 14px;
+      padding: 11px 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .summary-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .summary-net {
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--text-primary);
+    }
+
+    .summary-grid {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+
+    .summary-inc { color: var(--accent-income); font-weight: 600; }
+    .summary-exp { color: var(--accent-expense); font-weight: 600; }
+
+    .active-chips-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .active-filter-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 28px;
+      padding: 0 10px;
+      border-radius: 999px;
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      font-size: 12px;
+      font-weight: 500;
+    }
+
+    /* Transaction List */
+    .day-group {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .day-header {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      padding: 4px 2px 2px;
+    }
+
+    .tx-item {
+      width: 100%;
+      text-align: left;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: 14px;
+      padding: 11px 13px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      transition: background 0.15s ease;
+    }
+
+    .tx-item:hover { background: var(--bg-elevated); }
+
+    .tx-left {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .tx-title-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .tx-cat {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .tx-sub-line {
+      font-size: 12px;
+      color: var(--text-secondary);
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .badge-origin {
+      font-size: 10px;
+      font-weight: 700;
+      padding: 2px 6px;
+      border-radius: 6px;
+      background: var(--accent-agent-soft);
+      color: var(--accent-agent);
+    }
+
+    .badge-draft {
+      font-size: 10px;
+      font-weight: 700;
+      padding: 2px 6px;
+      border-radius: 6px;
+      background: var(--accent-draft-soft);
+      color: var(--accent-draft);
+    }
+
+    .tx-amount {
+      font-size: 15px;
+      font-weight: 700;
+      flex-shrink: 0;
+    }
+
+    .tx-amount.expense { color: var(--text-primary); }
+    .tx-amount.income { color: var(--accent-income); }
+
+    .empty-state {
+      text-align: center;
+      padding: 36px 16px;
+      color: var(--text-muted);
+      font-size: 14px;
+    }
+
+    /* ==========================================================================
+       UNIFIED FORM CONTROLS (STRICT 44px HEIGHT / 12px RADIUS)
+       ========================================================================== */
+    .form-group {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .form-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-secondary);
+    }
+
+    .form-label-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .label-action-btn {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--accent-income);
+      padding: 0 2px;
+    }
+
+    .text-field {
+      width: 100%;
+      height: var(--control-h);
+      border-radius: var(--control-radius);
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-surface);
+      padding: 0 12px;
+      font-size: 14px;
+      font-variant-numeric: tabular-nums;
+      color: var(--text-primary);
+      outline: none;
+    }
+
+    .text-field:focus { border-color: var(--text-primary); }
+
+    .btn-primary-full {
+      width: 100%;
+      height: var(--control-h);
+      border-radius: var(--control-radius);
+      background: var(--text-primary);
+      color: var(--bg-canvas);
+      font-size: 14px;
+      font-weight: 600;
+    }
+
+    .btn-secondary {
+      height: var(--control-h);
+      padding: 0 16px;
+      border-radius: var(--control-radius);
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      font-size: 14px;
+      font-weight: 600;
+    }
+
+    .btn-danger-outline {
+      height: var(--control-h);
+      padding: 0 14px;
+      border-radius: var(--control-radius);
+      border: 1px solid var(--accent-expense);
+      color: var(--accent-expense);
+      font-size: 14px;
+      font-weight: 600;
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+
+    .stepper-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .stepper-row .text-field {
+      flex: 1;
+      min-width: 0;
+      text-align: center;
+    }
+
+    .stepper-btn {
+      width: var(--control-h);
+      height: var(--control-h);
+      border-radius: var(--control-radius);
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-surface);
+      color: var(--text-primary);
+      font-size: 20px;
+      font-weight: 500;
+      flex-shrink: 0;
+      transition: background 0.15s ease, transform 0.1s ease, opacity 0.15s ease;
+    }
+
+    .stepper-btn:hover:not(:disabled) {
+      background: var(--bg-elevated);
+    }
+
+    .stepper-btn:active:not(:disabled) {
+      transform: scale(0.95);
+    }
+
+    .stepper-btn:disabled {
+      opacity: 0.35;
+      cursor: not-allowed;
+    }
+
+    .quick-date-btn {
+      height: var(--control-h);
+      border-radius: var(--control-radius);
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-surface);
+      color: var(--text-secondary);
+      font-size: 14px;
+      font-weight: 600;
+      transition: all 0.15s ease;
+    }
+
+    .quick-date-btn.active {
+      background: var(--text-primary);
+      border-color: var(--text-primary);
+      color: var(--bg-canvas);
+    }
+
+    .segmented-control {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 4px;
+      padding: 4px;
+      height: var(--control-h);
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--control-radius);
+    }
+
+    .segmented-control.cols-2 {
+      grid-template-columns: repeat(2, 1fr);
+    }
+
+    .seg-btn {
+      height: 100%;
+      border-radius: 8px;
+      color: var(--text-secondary);
+      font-size: 13px;
+      font-weight: 600;
+      transition: all 0.18s var(--spring);
+    }
+
+    .seg-btn.active {
+      background: var(--bg-canvas);
+      color: var(--text-primary);
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.1);
+    }
+
+    /* Settings & Management Cards */
+    .settings-section {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .section-heading {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      padding-left: 2px;
+    }
+
+    .menu-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: 16px;
+      overflow: hidden;
+    }
+
+    .menu-row {
+      width: 100%;
+      min-height: 52px;
+      padding: 12px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--border-subtle);
+      font-size: 14px;
+      font-weight: 500;
+      text-align: left;
+    }
+
+    .menu-row:last-child { border-bottom: none; }
+    .menu-row:hover { background: var(--bg-elevated); }
+    .menu-row.danger { color: var(--accent-expense); }
+
+    .menu-row-sub {
+      font-size: 12px;
+      color: var(--text-secondary);
+      margin-top: 2px;
+    }
+
+    .menu-row-right {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      color: var(--text-secondary);
+      font-size: 14px;
+      font-weight: 500;
+    }
+
+    /* Language Selector Screen (Telegram-style radio card) */
+    .lang-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: 16px;
+      overflow: hidden;
+    }
+
+    .lang-card-heading {
+      padding: 13px 16px 6px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--accent-agent);
+    }
+
+    .lang-row {
+      width: 100%;
+      padding: 12px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: flex-start;
+      gap: 16px;
+      text-align: left;
+      position: relative;
+      transition: background 0.15s ease;
+    }
+
+    .lang-row:hover { background: var(--bg-elevated); }
+
+    .lang-row:not(:last-child)::after {
+      content: "";
+      position: absolute;
+      left: 54px;
+      right: 0;
+      bottom: 0;
+      height: 1px;
+      background: var(--border-subtle);
+    }
+
+    .lang-radio {
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      border: 2px solid var(--text-muted);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      transition: border-color 0.18s var(--spring);
+    }
+
+    .lang-radio::after {
+      content: "";
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--accent-agent);
+      transform: scale(0);
+      transition: transform 0.18s var(--spring);
+    }
+
+    .lang-row.selected .lang-radio {
+      border-color: var(--accent-agent);
+    }
+
+    .lang-row.selected .lang-radio::after {
+      transform: scale(1);
+    }
+
+    .lang-texts {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+
+    .lang-native {
+      font-size: 15px;
+      font-weight: 500;
+      color: var(--text-primary);
+      line-height: 1.25;
+    }
+
+    .lang-sub {
+      font-size: 13px;
+      color: var(--text-secondary);
+      line-height: 1.2;
+    }
+
+    /* Category CRUD Tree */
+    .cat-tree-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: 14px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .cat-tree-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .cat-tree-name {
+      font-size: 15px;
+      font-weight: 600;
+    }
+
+    .cat-tree-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .mini-btn {
+      height: 28px;
+      padding: 0 9px;
+      border-radius: 8px;
+      background: var(--bg-elevated);
+      color: var(--text-secondary);
+      font-size: 12px;
+      font-weight: 600;
+    }
+
+    .mini-btn:hover { color: var(--text-primary); }
+    .mini-btn.danger { color: var(--accent-expense); }
+
+    .subcat-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding-left: 12px;
+      border-left: 2px solid var(--border-subtle);
+    }
+
+    .subcat-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 13px;
+      color: var(--text-secondary);
+    }
+
+    /* ==========================================================================
+       MODALS & BOTTOM SHEETS
+       ========================================================================== */
+    .modal-backdrop {
+      position: absolute;
+      inset: 0;
+      background: var(--backdrop);
+      z-index: 60;
+      display: flex;
+      align-items: flex-end;
+      justify-content: center;
+      padding: 12px;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.2s ease;
+    }
+
+    .modal-backdrop.open {
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    .modal-card {
+      width: 100%;
+      max-height: 85%;
+      overflow-y: auto;
+      background: var(--bg-canvas);
+      border: 1px solid var(--border-subtle);
+      border-radius: 24px;
+      padding: 18px 16px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      transform: translateY(18px);
+      transition: transform 0.24s var(--spring);
+    }
+
+    .modal-backdrop.open .modal-card { transform: translateY(0); }
+
+    .modal-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .modal-title {
+      font-size: 17px;
+      font-weight: 700;
+    }
+
+    .modal-close-btn {
+      width: 32px;
+      height: 32px;
+      border-radius: 50%;
+      background: var(--bg-surface);
+      color: var(--text-secondary);
+      font-size: 14px;
+    }
+
+    .modal-footer-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-top: 2px;
+    }
+
+    /* Toast */
+    .toast {
+      position: absolute;
+      top: 66px;
+      left: 50%;
+      transform: translateX(-50%) translateY(-10px);
+      background: var(--text-primary);
+      color: var(--bg-canvas);
+      padding: 9px 16px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 600;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.2);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.2s ease, transform 0.22s var(--spring);
+      z-index: 100;
+      white-space: nowrap;
+    }
+
+    .toast.show {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
+  </style>
+</head>
+<body>
+  <div class="studio">
+    <div class="phone-frame" id="appRoot">
+      <div class="toast" id="toast"></div>
+
+      <!-- ====================================================================
+           MAIN SCREEN: QUICK ADD
+           ==================================================================== -->
+      <div class="main-view">
+        <!-- Top Bar -->
+        <header class="top-bar">
+          <button class="icon-circle-btn" id="openHistoryBtn" type="button" data-i18n-aria="history" aria-label="History">
+            <!-- Classic counterclockwise arrow circle with clock hands -->
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+              <path d="M3 3v5h5" />
+              <path d="M12 7v5l3 2" />
+            </svg>
+          </button>
+
+          <div class="status-pill">
+            <span class="status-dot"></span>
+            <span data-i18n="localStatus">Local</span>
+          </div>
+
+          <button class="icon-circle-btn" id="openSettingsBtn" type="button" data-i18n-aria="settings" aria-label="Settings">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+            </svg>
+          </button>
+        </header>
+
+        <!-- ZONE 1: Account Carousel -->
+        <section class="zone-account" id="accountSwipeZone">
+          <div class="account-card" id="accountCard">
+            <div class="account-card-top">
+              <div class="account-meta">
+                <span class="account-name" id="accountName">карты</span>
+                <span class="currency-badge" id="accountCurrency">RUB</span>
+              </div>
+              <div class="account-nav">
+                <button class="chevron-btn" id="prevAccountBtn" type="button" data-i18n-aria="prevAccount" aria-label="Previous account">‹</button>
+                <button class="chevron-btn" id="nextAccountBtn" type="button" data-i18n-aria="nextAccount" aria-label="Next account">›</button>
+              </div>
+            </div>
+            <div class="account-balance tabular" id="accountBalance">0 ₽</div>
+            <div class="account-footer">
+              <span class="swipe-hint" data-i18n="swipeAccountHint">Swipe to switch account</span>
+              <div class="account-dots" id="accountDots"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ZONE 2: Type Toggle, Amount, Autofill, Note & Categories -->
+        <section class="zone-entry" id="typeSwipeZone">
+          <div class="type-row">
+            <div class="type-toggle">
+              <button class="type-btn" id="typeExpenseBtn" type="button" data-i18n="expense">Expense</button>
+              <button class="type-btn" id="typeIncomeBtn" type="button" data-i18n="income">Income</button>
+            </div>
+          </div>
+
+          <div class="amount-block">
+            <div class="formula-line tabular" id="formulaLine"></div>
+            <div class="amount-value tabular is-zero" id="amountDisplay">0 ₽</div>
+          </div>
+
+          <div class="meta-row" id="metaRow"></div>
+
+          <div class="cat-section">
+            <div class="cat-row-wrap">
+              <button class="cat-search-btn" id="openCatPickerBtn" type="button" data-i18n-aria="searchAllCategories" data-i18n-title="searchAllCategories" aria-label="Search & all categories" title="Search & all categories">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="11" cy="11" r="7" />
+                  <line x1="21" y1="21" x2="16.65" y2="16.65" />
+                </svg>
+              </button>
+              <div class="cat-carousel-wrap" id="parentCatWrap">
+                <div class="cat-strip" id="parentCatStrip"></div>
+              </div>
+            </div>
+            <div class="cat-carousel-wrap full-bleed" id="childCatWrap" style="display: none;">
+              <div class="cat-strip" id="childCatStrip"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ZONE 3: Fixed Calculator Keypad -->
+        <section class="zone-keypad">
+          <div class="calc-grid" id="calcGrid">
+            <button class="calc-key" data-key="7" type="button">7</button>
+            <button class="calc-key" data-key="8" type="button">8</button>
+            <button class="calc-key" data-key="9" type="button">9</button>
+            <button class="calc-key op" data-key="÷" type="button">÷</button>
+
+            <button class="calc-key" data-key="4" type="button">4</button>
+            <button class="calc-key" data-key="5" type="button">5</button>
+            <button class="calc-key" data-key="6" type="button">6</button>
+            <button class="calc-key op" data-key="×" type="button">×</button>
+
+            <button class="calc-key" data-key="1" type="button">1</button>
+            <button class="calc-key" data-key="2" type="button">2</button>
+            <button class="calc-key" data-key="3" type="button">3</button>
+            <button class="calc-key op" data-key="−" type="button">−</button>
+
+            <button class="calc-key" data-key="," type="button">,</button>
+            <button class="calc-key" data-key="0" type="button">0</button>
+            <button class="calc-key" data-key="⌫" type="button" data-i18n-aria="backspace" aria-label="Backspace">⌫</button>
+            <button class="calc-key op" data-key="+" type="button">+</button>
+          </div>
+
+          <div class="action-row">
+            <button class="date-pill-btn tabular" id="datePillBtn" type="button">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="4" width="18" height="18" rx="3" />
+                <line x1="16" y1="2" x2="16" y2="6" />
+                <line x1="8" y1="2" x2="8" y2="6" />
+                <line x1="3" y1="10" x2="21" y2="10" />
+              </svg>
+              <span id="datePillLabel">Today</span>
+            </button>
+            <button class="submit-btn expense" id="submitBtn" type="button">✓ Save</button>
+          </div>
+        </section>
+      </div>
+
+      <!-- ====================================================================
+           SLIDE-OVER: HISTORY SCREEN
+           ==================================================================== -->
+      <div class="slide-screen" id="historyScreen">
+        <div class="screen-header">
+          <div class="screen-header-left">
+            <button class="icon-circle-btn" id="closeHistoryBtn" type="button" data-i18n-aria="back" aria-label="Back">←</button>
+            <span class="screen-title" data-i18n="history">History</span>
+          </div>
+          <div class="screen-header-right">
+            <button class="icon-circle-btn" id="toggleSearchBtn" type="button" data-i18n-aria="search" aria-label="Search">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="11" cy="11" r="7" />
+                <line x1="21" y1="21" x2="16.65" y2="16.65" />
+              </svg>
+            </button>
+            <button class="icon-circle-btn" id="historyMenuBtn" type="button" data-i18n-aria="menu" aria-label="Menu">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+                <circle cx="12" cy="5" r="1.8" />
+                <circle cx="12" cy="12" r="1.8" />
+                <circle cx="12" cy="19" r="1.8" />
+              </svg>
+            </button>
+            <div class="dropdown-menu" id="historyDropdown">
+              <button class="dropdown-item" id="openFiltersBtn" type="button">
+                <span class="dropdown-item-left">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3" />
+                  </svg>
+                  <span data-i18n="filters">Filters</span>
+                </span>
+                <span class="filter-badge" id="filterCountBadge" style="display: none;">0</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="search-bar-wrap" id="searchBarWrap">
+          <input class="text-field" id="historySearchInput" type="search" data-i18n-placeholder="historySearchPlaceholder" placeholder="Search by note, category, amount..." />
+        </div>
+
+        <div class="screen-body">
+          <div class="period-bar">
+            <button class="period-step-btn" id="prevPeriodBtn" type="button" data-i18n-aria="prevMonth" aria-label="Previous month">‹</button>
+            <button class="period-label-btn" id="openPeriodModalBtn" type="button">
+              <span id="periodLabelText">December 2026</span>
+              <span style="font-size: 11px; color: var(--text-muted);">▾</span>
+            </button>
+            <button class="period-step-btn" id="nextPeriodBtn" type="button" data-i18n-aria="nextMonth" aria-label="Next month">›</button>
+          </div>
+
+          <div class="active-chips-row" id="activeFilterChips" style="display: none;"></div>
+          <div class="currency-summary-list" id="historySummary"></div>
+          <div id="historyList"></div>
+        </div>
+      </div>
+
+      <!-- ====================================================================
+           SLIDE-OVER: SETTINGS SCREEN
+           ==================================================================== -->
+      <div class="slide-screen" id="settingsScreen">
+        <div class="screen-header">
+          <div class="screen-header-left">
+            <button class="icon-circle-btn" id="closeSettingsBtn" type="button" data-i18n-aria="back" aria-label="Back">←</button>
+            <span class="screen-title" data-i18n="settings">Settings</span>
+          </div>
+        </div>
+        <div class="screen-body">
+          <div class="settings-section">
+            <div class="section-heading" data-i18n="appearance">Appearance</div>
+            <div class="segmented-control" id="themeSegmented">
+              <button class="seg-btn" data-theme-val="system" type="button" data-i18n="themeSystem">System</button>
+              <button class="seg-btn" data-theme-val="light" type="button" data-i18n="themeLight">Light</button>
+              <button class="seg-btn" data-theme-val="dark" type="button" data-i18n="themeDark">Dark</button>
+            </div>
+          </div>
+
+          <div class="settings-section">
+            <div class="section-heading" data-i18n="management">Management</div>
+            <div class="menu-card">
+              <button class="menu-row" id="openLanguageBtn" type="button">
+                <div data-i18n="language">Language</div>
+                <span class="menu-row-right">
+                  <span id="settingsLangValue">English</span>
+                  <span style="color: var(--text-muted);">›</span>
+                </span>
+              </button>
+              <button class="menu-row" id="openCategoriesBtn" type="button">
+                <div>
+                  <div data-i18n="categories">Categories</div>
+                  <div class="menu-row-sub" data-i18n="categoriesSub">2-level expense & income tree</div>
+                </div>
+                <span style="color: var(--text-muted);">›</span>
+              </button>
+              <button class="menu-row" id="openAccountsBtn" type="button">
+                <div>
+                  <div data-i18n="accounts">Accounts</div>
+                  <div class="menu-row-sub" data-i18n="accountsSub">Balances & adding accounts</div>
+                </div>
+                <span style="color: var(--text-muted);">›</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="settings-section">
+            <div class="section-heading" data-i18n="dataSection">Data (Local-First)</div>
+            <div class="menu-card">
+              <button class="menu-row" id="exportSnapshotBtn" type="button">
+                <div>
+                  <div data-i18n="exportSnapshot">Export runecash_snapshot.json</div>
+                  <div class="menu-row-sub" data-i18n="exportSnapshotSub">Full v1 snapshot (accounts, categories, transactions)</div>
+                </div>
+                <span style="color: var(--text-muted);">↓</span>
+              </button>
+              <button class="menu-row danger" id="resetDemoBtn" type="button">
+                <div>
+                  <div data-i18n="resetDemo">Reset demo data</div>
+                  <div class="menu-row-sub" data-i18n="resetDemoSub">Restore initial accounts & transactions</div>
+                </div>
+                <span>↺</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ====================================================================
+           SLIDE-OVER LEVEL 2: LANGUAGE SELECTOR
+           ==================================================================== -->
+      <div class="slide-screen level-2" id="languageScreen">
+        <div class="screen-header">
+          <div class="screen-header-left">
+            <button class="icon-circle-btn" id="closeLanguageBtn" type="button" data-i18n-aria="back" aria-label="Back">←</button>
+            <span class="screen-title" data-i18n="language">Language</span>
+          </div>
+        </div>
+        <div class="screen-body">
+          <div class="lang-card">
+            <div class="lang-card-heading" data-i18n="language">Language</div>
+            <div id="langOptionsList"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ====================================================================
+           SLIDE-OVER LEVEL 2: CATEGORIES CRUD
+           ==================================================================== -->
+      <div class="slide-screen level-2" id="categoriesScreen">
+        <div class="screen-header">
+          <div class="screen-header-left">
+            <button class="icon-circle-btn" id="closeCategoriesBtn" type="button" data-i18n-aria="back" aria-label="Back">←</button>
+            <span class="screen-title" data-i18n="categories">Categories</span>
+          </div>
+        </div>
+        <div class="screen-body">
+          <div class="segmented-control cols-2" id="catKindTabs">
+            <button class="seg-btn active" data-kind="expense" type="button" data-i18n="expensesPlural">Expenses</button>
+            <button class="seg-btn" data-kind="income" type="button" data-i18n="incomesPlural">Income</button>
+          </div>
+          <div style="display: flex; gap: 8px;">
+            <input class="text-field" id="newRootCatInput" type="text" data-i18n-placeholder="newRootCatPlaceholder" placeholder="New root category..." />
+            <button class="btn-secondary" id="addRootCatBtn" type="button" style="flex-shrink: 0;" data-i18n="add">Add</button>
+          </div>
+          <div id="catTreeList" style="display: flex; flex-direction: column; gap: 10px;"></div>
+        </div>
+      </div>
+
+      <!-- ====================================================================
+           SLIDE-OVER LEVEL 2: ACCOUNTS CRUD
+           ==================================================================== -->
+      <div class="slide-screen level-2" id="accountsScreen">
+        <div class="screen-header">
+          <div class="screen-header-left">
+            <button class="icon-circle-btn" id="closeAccountsBtn" type="button" data-i18n-aria="back" aria-label="Back">←</button>
+            <span class="screen-title" data-i18n="accounts">Accounts</span>
+          </div>
+        </div>
+        <div class="screen-body">
+          <div id="accountsManageList" style="display: flex; flex-direction: column; gap: 10px;"></div>
+          <div class="settings-section" style="margin-top: 8px;">
+            <div class="section-heading" data-i18n="newAccount">New account</div>
+            <div class="form-group">
+              <label class="form-label" for="newAccName" data-i18n="name">Name</label>
+              <input class="text-field" id="newAccName" type="text" data-i18n-placeholder="newAccNamePlaceholder" placeholder="e.g. cash" />
+            </div>
+            <div class="grid-2">
+              <div class="form-group">
+                <label class="form-label" for="newAccCurrency" data-i18n="currencyIso">Currency (ISO)</label>
+                <input class="text-field" id="newAccCurrency" type="text" maxlength="3" value="RUB" />
+              </div>
+              <div class="form-group">
+                <label class="form-label" for="newAccOpening" data-i18n="openingBalance">Opening balance</label>
+                <input class="text-field" id="newAccOpening" type="number" step="0.01" value="0" />
+              </div>
+            </div>
+            <button class="btn-primary-full" id="addAccountBtn" type="button" data-i18n="addAccount">Add account</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- ====================================================================
+           MODAL: DATE & TIME PICKER
+           ==================================================================== -->
+      <div class="modal-backdrop" id="dateModal">
+        <div class="modal-card">
+          <div class="modal-header">
+            <span class="modal-title" data-i18n="dateAndTime">Date & Time</span>
+            <button class="modal-close-btn" id="closeDateModalBtn" type="button" data-i18n-aria="close" aria-label="Close">✕</button>
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="customDateInput" data-i18n="date">Date</label>
+            <div class="stepper-row">
+              <button class="stepper-btn" id="dateMinusBtn" type="button" data-i18n-aria="minus1Day" aria-label="Minus 1 day">−</button>
+              <input class="text-field" id="customDateInput" type="date" />
+              <button class="stepper-btn" id="datePlusBtn" type="button" data-i18n-aria="plus1Day" aria-label="Plus 1 day">+</button>
+            </div>
+          </div>
+          <div class="form-group">
+            <div class="form-label-row">
+              <label class="form-label" for="customTimeInput" data-i18n="time">Time</label>
+              <button class="label-action-btn" id="pickNowTimeBtn" type="button" data-i18n="now">Now</button>
+            </div>
+            <div class="stepper-row">
+              <button class="stepper-btn" id="timeMinusBtn" type="button" data-i18n-aria="minus1Hour" aria-label="Minus 1 hour">−</button>
+              <input class="text-field" id="customTimeInput" type="time" />
+              <button class="stepper-btn" id="timePlusBtn" type="button" data-i18n-aria="plus1Hour" aria-label="Plus 1 hour">+</button>
+            </div>
+          </div>
+          <button class="btn-primary-full" id="applyDateBtn" type="button" data-i18n="apply">Apply</button>
+        </div>
+      </div>
+
+      <!-- ====================================================================
+           MODAL: PERIOD PRESETS (HISTORY)
+           ==================================================================== -->
+      <div class="modal-backdrop" id="periodModal">
+        <div class="modal-card">
+          <div class="modal-header">
+            <span class="modal-title" data-i18n="period">Period</span>
+            <button class="modal-close-btn" id="closePeriodModalBtn" type="button" data-i18n-aria="close" aria-label="Close">✕</button>
+          </div>
+          <div style="display: flex; flex-direction: column; gap: 8px;" id="periodPresetBtns">
+            <button class="quick-date-btn" data-preset="this_month" type="button" data-i18n="thisMonth">This month</button>
+            <button class="quick-date-btn" data-preset="last_month" type="button" data-i18n="lastMonth">Last month</button>
+            <button class="quick-date-btn" data-preset="last_7" type="button" data-i18n="last7Days">Last 7 days</button>
+            <button class="quick-date-btn" data-preset="all" type="button" data-i18n="allTime">All time</button>
+          </div>
+          <div class="grid-2">
+            <div class="form-group">
+              <label class="form-label" for="periodFromInput" data-i18n="fromDate">From</label>
+              <input class="text-field" id="periodFromInput" type="date" />
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="periodToInput" data-i18n="toDate">To</label>
+              <input class="text-field" id="periodToInput" type="date" />
+            </div>
+          </div>
+          <button class="btn-primary-full" id="applyCustomPeriodBtn" type="button" data-i18n="applyCustomPeriod">Apply custom</button>
+        </div>
+      </div>
+
+      <!-- ====================================================================
+           MODAL: ADVANCED FILTERS (HISTORY)
+           ==================================================================== -->
+      <div class="modal-backdrop" id="filtersModal">
+        <div class="modal-card">
+          <div class="modal-header">
+            <span class="modal-title" data-i18n="filters">Filters</span>
+            <button class="modal-close-btn" id="closeFiltersModalBtn" type="button" data-i18n-aria="close" aria-label="Close">✕</button>
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="filterAccountSelect" data-i18n="account">Account</label>
+            <select class="text-field" id="filterAccountSelect"></select>
+          </div>
+          <div class="grid-2">
+            <div class="form-group">
+              <label class="form-label" for="filterOriginSelect" data-i18n="origin">Origin</label>
+              <select class="text-field" id="filterOriginSelect">
+                <option value="all" data-i18n="all">All</option>
+                <option value="mobile">mobile</option>
+                <option value="agent:hermes">agent:hermes</option>
+                <option value="migration">migration</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="filterTypeSelect" data-i18n="type">Type</label>
+              <select class="text-field" id="filterTypeSelect">
+                <option value="all" data-i18n="all">All</option>
+                <option value="expense" data-i18n="expense">Expense</option>
+                <option value="income" data-i18n="income">Income</option>
+              </select>
+            </div>
+          </div>
+          <div class="grid-2">
+            <div class="form-group">
+              <label class="form-label" for="filterParentCatSelect" data-i18n="category">Category</label>
+              <select class="text-field" id="filterParentCatSelect"></select>
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="filterStatusSelect" data-i18n="status">Status</label>
+              <select class="text-field" id="filterStatusSelect">
+                <option value="all" data-i18n="all">All</option>
+                <option value="confirmed">confirmed</option>
+                <option value="draft">draft</option>
+              </select>
+            </div>
+          </div>
+          <div class="modal-footer-row">
+            <button class="btn-secondary" id="resetFiltersBtn" type="button" data-i18n="reset">Reset</button>
+            <button class="btn-primary-full" id="applyFiltersBtn" type="button" data-i18n="apply">Apply</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- ====================================================================
+           MODAL: EDIT TRANSACTION
+           ==================================================================== -->
+      <div class="modal-backdrop" id="editTxModal">
+        <div class="modal-card">
+          <div class="modal-header">
+            <span class="modal-title" data-i18n="transaction">Transaction</span>
+            <button class="modal-close-btn" id="closeEditTxBtn" type="button" data-i18n-aria="close" aria-label="Close">✕</button>
+          </div>
+          <div class="grid-2">
+            <div class="form-group">
+              <label class="form-label" for="editTxType" data-i18n="type">Type</label>
+              <select class="text-field" id="editTxType">
+                <option value="expense" data-i18n="expense">Expense</option>
+                <option value="income" data-i18n="income">Income</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="editTxAccount" data-i18n="account">Account</label>
+              <select class="text-field" id="editTxAccount"></select>
+            </div>
+          </div>
+          <div class="grid-2">
+            <div class="form-group">
+              <label class="form-label" for="editTxAmount" data-i18n="amount">Amount</label>
+              <input class="text-field" id="editTxAmount" type="number" step="0.01" min="0.01" />
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="editTxStatus" data-i18n="status">Status</label>
+              <select class="text-field" id="editTxStatus">
+                <option value="confirmed">confirmed</option>
+                <option value="draft">draft</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="editTxCategory" data-i18n="category">Category</label>
+            <select class="text-field" id="editTxCategory"></select>
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="editTxDate" data-i18n="date">Date</label>
+            <div class="stepper-row">
+              <button class="stepper-btn" id="editDateMinusBtn" type="button" data-i18n-aria="minus1Day" aria-label="Minus 1 day">−</button>
+              <input class="text-field" id="editTxDate" type="date" />
+              <button class="stepper-btn" id="editDatePlusBtn" type="button" data-i18n-aria="plus1Day" aria-label="Plus 1 day">+</button>
+            </div>
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="editTxTime" data-i18n="time">Time</label>
+            <div class="stepper-row">
+              <button class="stepper-btn" id="editTimeMinusBtn" type="button" data-i18n-aria="minus1Hour" aria-label="Minus 1 hour">−</button>
+              <input class="text-field" id="editTxTime" type="time" />
+              <button class="stepper-btn" id="editTimePlusBtn" type="button" data-i18n-aria="plus1Hour" aria-label="Plus 1 hour">+</button>
+            </div>
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="editTxNote" data-i18n="note">Note</label>
+            <input class="text-field" id="editTxNote" type="text" data-i18n-placeholder="commentPlaceholder" placeholder="Comment..." />
+          </div>
+          <div class="modal-footer-row">
+            <button class="btn-danger-outline" id="deleteTxBtn" type="button" data-i18n="delete">Delete</button>
+            <button class="btn-primary-full" id="saveEditTxBtn" type="button" data-i18n="save">Save</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- ====================================================================
+           MODAL: RENAME / ADD SUBCATEGORY
+           ==================================================================== -->
+      <div class="modal-backdrop" id="catPromptModal">
+        <div class="modal-card">
+          <div class="modal-header">
+            <span class="modal-title" id="catPromptTitle" data-i18n="category">Category</span>
+            <button class="modal-close-btn" id="closeCatPromptBtn" type="button" data-i18n-aria="close" aria-label="Close">✕</button>
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="catPromptInput" data-i18n="name">Name</label>
+            <input class="text-field" id="catPromptInput" type="text" data-i18n-placeholder="enterNamePlaceholder" placeholder="Enter name..." />
+          </div>
+          <button class="btn-primary-full" id="saveCatPromptBtn" type="button" data-i18n="save">Save</button>
+        </div>
+      </div>
+
+      <!-- ====================================================================
+           MODAL: ALL CATEGORIES & LIVE SEARCH PICKER
+           ==================================================================== -->
+      <div class="modal-backdrop" id="catPickerModal">
+        <div class="modal-card">
+          <div class="modal-header">
+            <span class="modal-title" id="catPickerTitle" data-i18n="categories">Categories</span>
+            <button class="modal-close-btn" id="closeCatPickerBtn" type="button" data-i18n-aria="close" aria-label="Close">✕</button>
+          </div>
+          <input
+            class="text-field"
+            id="catPickerSearchInput"
+            type="search"
+            inputmode="search"
+            autocomplete="off"
+            data-i18n-placeholder="catPickerSearchPlaceholder"
+            placeholder="Search category or subcategory..."
+          />
+          <div class="cat-picker-list" id="catPickerList"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      const STORAGE_KEY = 'runecash_proto_v5';
+      const CURRENCY_SYM = { RUB: '₽', USD: '$', EUR: '€', GBP: '£', KZT: '₸' };
+
+      // ======================================================================
+      // INTERNATIONALIZATION (English / Русский, System-driven, EN fallback)
+      // ======================================================================
+      const I18N = {
+        en: {
+          appTitle: 'RuneCash — Interactive Prototype',
+          decimalSep: '.',
+          monthsNom: ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'],
+          monthsGen: ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'],
+          monthsShort: ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'],
+          localStatus: 'Local',
+          history: 'History',
+          settings: 'Settings',
+          back: 'Back',
+          close: 'Close',
+          search: 'Search',
+          menu: 'Menu',
+          filters: 'Filters',
+          prevAccount: 'Previous account',
+          nextAccount: 'Next account',
+          swipeAccountHint: 'Swipe to switch account',
+          expense: 'Expense',
+          income: 'Income',
+          expensesPlural: 'Expenses',
+          incomesPlural: 'Income',
+          searchAllCategories: 'Search & all categories',
+          backspace: 'Backspace',
+          today: 'Today',
+          yesterday: 'Yesterday',
+          calculateAction: '= Calculate',
+          saveAction: '✓ Save',
+          addNote: '+ Note',
+          commentPlaceholder: 'Comment...',
+          clearAutofill: 'Clear autofill',
+          noCategory: 'Uncategorized',
+          historySearchPlaceholder: 'Search by note, category, amount...',
+          prevMonth: 'Previous month',
+          nextMonth: 'Next month',
+          thisMonth: 'This month',
+          thisMonthSuffix: ' · This month',
+          lastMonth: 'Last month',
+          last7Days: 'Last 7 days',
+          allTime: 'All time',
+          period: 'Period',
+          fromDate: 'From',
+          toDate: 'To',
+          applyCustomPeriod: 'Apply custom',
+          appearance: 'Appearance',
+          themeSystem: 'System',
+          themeLight: 'Light',
+          themeDark: 'Dark',
+          language: 'Language',
+          management: 'Management',
+          categories: 'Categories',
+          categoriesSub: '2-level expense & income tree',
+          accounts: 'Accounts',
+          accountsSub: 'Balances & adding accounts',
+          dataSection: 'Data (Local-First)',
+          exportSnapshot: 'Export runecash_snapshot.json',
+          exportSnapshotSub: 'Full v1 snapshot (accounts, categories, transactions)',
+          resetDemo: 'Reset demo data',
+          resetDemoSub: 'Restore initial accounts & transactions',
+          newRootCatPlaceholder: 'New root category...',
+          add: 'Add',
+          addSubBtn: '+ Sub',
+          editShortBtn: 'Edit',
+          newAccount: 'New account',
+          name: 'Name',
+          newAccNamePlaceholder: 'e.g. cash',
+          currencyIso: 'Currency (ISO)',
+          openingBalance: 'Opening balance',
+          addAccount: 'Add account',
+          dateAndTime: 'Date & Time',
+          date: 'Date',
+          time: 'Time',
+          now: 'Now',
+          minus1Day: 'Minus 1 day',
+          plus1Day: 'Plus 1 day',
+          minus1Hour: 'Minus 1 hour',
+          plus1Hour: 'Plus 1 hour',
+          apply: 'Apply',
+          reset: 'Reset',
+          account: 'Account',
+          allAccounts: 'All accounts',
+          origin: 'Origin',
+          type: 'Type',
+          category: 'Category',
+          allCategories: 'All categories',
+          status: 'Status',
+          all: 'All',
+          transaction: 'Transaction',
+          amount: 'Amount',
+          note: 'Note',
+          delete: 'Delete',
+          save: 'Save',
+          enterNamePlaceholder: 'Enter name...',
+          catPickerSearchPlaceholder: 'Search category or subcategory...',
+          rootCategory: 'Root category',
+          noCategories: 'No categories',
+          catNotFound: 'Category “{q}” not found',
+          noTransactionsPeriod: 'No transactions for selected period',
+          summaryIncome: 'Income:',
+          summaryExpense: 'Expense:',
+          chipAccount: 'Account: {val}',
+          chipOrigin: 'Origin: {val}',
+          chipCat: 'Cat: {val}',
+          chipStatus: 'Status: {val}',
+          renameCategory: 'Rename category',
+          subcatIn: 'Subcategory in “{name}”',
+          toastSaved: 'Saved: {val}',
+          toastTxUpdated: 'Transaction updated',
+          toastTxDeleted: 'Transaction deleted',
+          toastCatDeleted: 'Category deleted',
+          toastAccAdded: 'Account “{name}” added',
+          toastSnapshotDownloaded: 'runecash_snapshot.json downloaded',
+          toastDemoRestored: 'Demo data restored',
+        },
+        ru: {
+          appTitle: 'RuneCash — Интерактивный прототип',
+          decimalSep: ',',
+          monthsNom: ['Январь', 'Февраль', 'Март', 'Апрель', 'Май', 'Июнь', 'Июль', 'Август', 'Сентябрь', 'Октябрь', 'Ноябрь', 'Декабрь'],
+          monthsGen: ['января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'],
+          monthsShort: ['янв', 'фев', 'мар', 'апр', 'май', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'],
+          localStatus: 'Локально',
+          history: 'История',
+          settings: 'Настройки',
+          back: 'Назад',
+          close: 'Закрыть',
+          search: 'Поиск',
+          menu: 'Меню',
+          filters: 'Фильтры',
+          prevAccount: 'Предыдущий счёт',
+          nextAccount: 'Следующий счёт',
+          swipeAccountHint: 'Свайп — сменить счёт',
+          expense: 'Трата',
+          income: 'Доход',
+          expensesPlural: 'Траты',
+          incomesPlural: 'Доходы',
+          searchAllCategories: 'Поиск и все категории',
+          backspace: 'Удалить символ',
+          today: 'Сегодня',
+          yesterday: 'Вчера',
+          calculateAction: '= Посчитать',
+          saveAction: '✓ Сохранить',
+          addNote: '+ Заметка',
+          commentPlaceholder: 'Комментарий...',
+          clearAutofill: 'Сбросить автозаполнение',
+          noCategory: 'Без категории',
+          historySearchPlaceholder: 'Поиск по заметке, категории, сумме...',
+          prevMonth: 'Предыдущий месяц',
+          nextMonth: 'Следующий месяц',
+          thisMonth: 'Этот месяц',
+          thisMonthSuffix: ' · Этот месяц',
+          lastMonth: 'Прошлый месяц',
+          last7Days: 'Последние 7 дней',
+          allTime: 'Всё время',
+          period: 'Период',
+          fromDate: 'С даты',
+          toDate: 'По дату',
+          applyCustomPeriod: 'Применить произвольный',
+          appearance: 'Тема оформления',
+          themeSystem: 'Системная',
+          themeLight: 'Светлая',
+          themeDark: 'Тёмная',
+          language: 'Язык',
+          management: 'Управление',
+          categories: 'Категории',
+          categoriesSub: '2-уровневое дерево трат и доходов',
+          accounts: 'Счета',
+          accountsSub: 'Балансы и добавление счетов',
+          dataSection: 'Данные (Local-First)',
+          exportSnapshot: 'Экспорт runecash_snapshot.json',
+          exportSnapshotSub: 'Полный снапшот v1 (счета, категории, операции)',
+          resetDemo: 'Сбросить демо-данные',
+          resetDemoSub: 'Вернуть исходные счета и операции',
+          newRootCatPlaceholder: 'Новая корневая категория...',
+          add: 'Добавить',
+          addSubBtn: '+ Подкат',
+          editShortBtn: 'Изм.',
+          newAccount: 'Новый счёт',
+          name: 'Название',
+          newAccNamePlaceholder: 'Например: наличные',
+          currencyIso: 'Валюта (ISO)',
+          openingBalance: 'Начальный баланс',
+          addAccount: 'Добавить счёт',
+          dateAndTime: 'Дата и время',
+          date: 'Дата',
+          time: 'Время',
+          now: 'Сейчас',
+          minus1Day: 'Минус 1 день',
+          plus1Day: 'Плюс 1 день',
+          minus1Hour: 'Минус 1 час',
+          plus1Hour: 'Плюс 1 час',
+          apply: 'Применить',
+          reset: 'Сбросить',
+          account: 'Счёт',
+          allAccounts: 'Все счета',
+          origin: 'Источник',
+          type: 'Тип',
+          category: 'Категория',
+          allCategories: 'Все категории',
+          status: 'Статус',
+          all: 'Все',
+          transaction: 'Операция',
+          amount: 'Сумма',
+          note: 'Заметка',
+          delete: 'Удалить',
+          save: 'Сохранить',
+          enterNamePlaceholder: 'Введите название...',
+          catPickerSearchPlaceholder: 'Поиск категории или подкатегории...',
+          rootCategory: 'Корневая категория',
+          noCategories: 'Нет категорий',
+          catNotFound: 'Категория «{q}» не найдена',
+          noTransactionsPeriod: 'Нет операций за выбранный период',
+          summaryIncome: 'Доход:',
+          summaryExpense: 'Расход:',
+          chipAccount: 'Счёт: {val}',
+          chipOrigin: 'Источник: {val}',
+          chipCat: 'Кат: {val}',
+          chipStatus: 'Статус: {val}',
+          renameCategory: 'Переименовать категорию',
+          subcatIn: 'Подкатегория в «{name}»',
+          toastSaved: 'Сохранено: {val}',
+          toastTxUpdated: 'Операция обновлена',
+          toastTxDeleted: 'Операция удалена',
+          toastCatDeleted: 'Категория удалена',
+          toastAccAdded: 'Счёт «{name}» добавлен',
+          toastSnapshotDownloaded: 'runecash_snapshot.json скачан',
+          toastDemoRestored: 'Демо-данные восстановлены',
+        },
+      };
+
+      const SUPPORTED_LANGUAGES = [
+        { code: 'ru', native: 'Русский', english: 'Russian' },
+        { code: 'en', native: 'English', english: 'English' },
+      ];
+
+      function detectSystemLang() {
+        const list = (navigator.languages && navigator.languages.length)
+          ? navigator.languages
+          : [navigator.language || 'en'];
+        for (const item of list) {
+          if (!item) continue;
+          const primary = String(item).toLowerCase().split(/[-_]/)[0];
+          if (primary === 'ru') return 'ru';
+          if (primary === 'en') return 'en';
+        }
+        return 'en'; // Fallback to English for any other system language
+      }
+
+      function getActiveLang() {
+        if (typeof db !== 'undefined' && db && (db.language === 'ru' || db.language === 'en')) {
+          return db.language;
+        }
+        return detectSystemLang();
+      }
+
+      function t(key, vars) {
+        const lang = getActiveLang();
+        const dict = I18N[lang] || I18N.en;
+        let val = Object.prototype.hasOwnProperty.call(dict, key) ? dict[key] : I18N.en[key];
+        if (typeof val === 'string' && vars) {
+          for (const [k, v] of Object.entries(vars)) {
+            val = val.replace(`{${k}}`, String(v));
+          }
+        }
+        return val;
+      }
+
+      function getDecimalSep() {
+        return t('decimalSep') || '.';
+      }
+
+      function formatLocalIsoDate(dt) {
+        const y = dt.getFullYear();
+        const m = String(dt.getMonth() + 1).padStart(2, '0');
+        const d = String(dt.getDate()).padStart(2, '0');
+        return `${y}-${m}-${d}`;
+      }
+
+      function formatLocalHHMM(dt) {
+        return `${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`;
+      }
+
+      function getNowFloored() {
+        const now = new Date();
+        now.setSeconds(0, 0);
+        return now;
+      }
+
+      function getTodayIso() {
+        return formatLocalIsoDate(new Date());
+      }
+
+      function getYesterdayIso() {
+        const d = new Date();
+        d.setDate(d.getDate() - 1);
+        return formatLocalIsoDate(d);
+      }
+
+      function parseLocalDateTime(isoDate, hhmm) {
+        const [y, m, d] = (isoDate || getTodayIso()).split('-').map(Number);
+        const [hh, mm] = (hhmm || '00:00').split(':').map(Number);
+        return new Date(y, m - 1, d, hh, mm, 0, 0);
+      }
+
+      function clampToNow(isoDate, hhmm) {
+        const nowMin = getNowFloored();
+        const dt = parseLocalDateTime(isoDate, hhmm);
+        if (dt.getTime() > nowMin.getTime()) {
+          return { date: formatLocalIsoDate(nowMin), time: formatLocalHHMM(nowMin), clamped: true };
+        }
+        return { date: isoDate, time: hhmm, clamped: false };
+      }
+
+      function dateOffsetFromNow(daysBack) {
+        const d = new Date();
+        d.setDate(d.getDate() - daysBack);
+        return formatLocalIsoDate(d);
+      }
+
+      function getInitialSeed() {
+        const now = new Date();
+        const curY = now.getFullYear();
+        const curM = now.getMonth();
+        const prevMDate = (day) => formatLocalIsoDate(new Date(curY, curM - 1, day));
+        const curMDate = (day) => formatLocalIsoDate(new Date(curY, curM, Math.min(day, now.getDate())));
+
+        return {
+          theme: 'system',
+          language: detectSystemLang(),
+          accounts: [
+            { id: 'acc-cards', name: 'карты', currency: 'RUB', openingBalanceMinor: 118624648 },
+            { id: 'acc-crypto', name: 'crypto', currency: 'USD', openingBalanceMinor: 266891 },
+          ],
+          categories: [
+            // Expense roots & children (strictly 2 levels)
+            { id: 'cat-food', parentId: null, name: 'Еда и кафе', kind: 'expense' },
+            { id: 'cat-food-coffee', parentId: 'cat-food', name: 'Кофе и бары', kind: 'expense' },
+            { id: 'cat-food-groc', parentId: 'cat-food', name: 'Продукты', kind: 'expense' },
+            { id: 'cat-food-rest', parentId: 'cat-food', name: 'Рестораны', kind: 'expense' },
+
+            { id: 'cat-trans', parentId: null, name: 'Транспорт', kind: 'expense' },
+            { id: 'cat-trans-fuel', parentId: 'cat-trans', name: 'Бензин', kind: 'expense' },
+            { id: 'cat-trans-taxi', parentId: 'cat-trans', name: 'Такси', kind: 'expense' },
+
+            { id: 'cat-serv', parentId: null, name: 'Сервисы', kind: 'expense' },
+            { id: 'cat-serv-ai', parentId: 'cat-serv', name: 'AI-инструменты', kind: 'expense' },
+            { id: 'cat-serv-net', parentId: 'cat-serv', name: 'Интернет и связь', kind: 'expense' },
+            { id: 'cat-serv-vps', parentId: 'cat-serv', name: 'VPS', kind: 'expense' },
+
+            { id: 'cat-pers', parentId: null, name: 'Личное', kind: 'expense' },
+            { id: 'cat-pers-docs', parentId: 'cat-pers', name: 'Документы', kind: 'expense' },
+            { id: 'cat-pers-health', parentId: 'cat-pers', name: 'Здоровье', kind: 'expense' },
+            { id: 'cat-pers-fun', parentId: 'cat-pers', name: 'Развлечения', kind: 'expense' },
+
+            { id: 'cat-home', parentId: null, name: 'Дом', kind: 'expense' },
+            { id: 'cat-home-rent', parentId: 'cat-home', name: 'Коммуналка', kind: 'expense' },
+            { id: 'cat-home-repair', parentId: 'cat-home', name: 'Ремонт и уют', kind: 'expense' },
+
+            { id: 'cat-shop', parentId: null, name: 'Покупки', kind: 'expense' },
+            { id: 'cat-shop-clothes', parentId: 'cat-shop', name: 'Одежда', kind: 'expense' },
+            { id: 'cat-shop-tech', parentId: 'cat-shop', name: 'Техника', kind: 'expense' },
+
+            { id: 'cat-travel', parentId: null, name: 'Путешествия', kind: 'expense' },
+            { id: 'cat-travel-tickets', parentId: 'cat-travel', name: 'Билеты', kind: 'expense' },
+            { id: 'cat-travel-hotels', parentId: 'cat-travel', name: 'Жильё', kind: 'expense' },
+
+            // Income roots
+            { id: 'cat-inc-sal', parentId: null, name: 'Зарплата', kind: 'income' },
+            { id: 'cat-inc-int', parentId: null, name: 'Проценты', kind: 'income' },
+            { id: 'cat-inc-free', parentId: null, name: 'Фриланс', kind: 'income' },
+            { id: 'cat-inc-cashback', parentId: null, name: 'Кэшбэк', kind: 'income' },
+            { id: 'cat-inc-gifts', parentId: null, name: 'Подарки', kind: 'income' },
+            { id: 'cat-inc-other', parentId: null, name: 'Прочее', kind: 'income' },
+          ],
+          transactions: [
+            // Current month
+            { id: 'tx-01', accountId: 'acc-cards', type: 'expense', amountMinor: 32000, categoryId: 'cat-food-coffee', note: '', date: dateOffsetFromNow(0), time: '08:15', origin: 'mobile', status: 'confirmed' },
+            { id: 'tx-02', accountId: 'acc-cards', type: 'expense', amountMinor: 62000, categoryId: 'cat-trans-taxi', note: 'Такси до центра', date: dateOffsetFromNow(0), time: '07:40', origin: 'agent:hermes', status: 'draft' },
+            { id: 'tx-03', accountId: 'acc-cards', type: 'expense', amountMinor: 145000, categoryId: 'cat-food-groc', note: 'ВкусВилл', date: dateOffsetFromNow(1), time: '20:40', origin: 'agent:hermes', status: 'confirmed' },
+            { id: 'tx-04', accountId: 'acc-crypto', type: 'expense', amountMinor: 2000, categoryId: 'cat-serv-ai', note: 'Claude Pro', date: dateOffsetFromNow(1), time: '14:15', origin: 'agent:hermes', status: 'confirmed' },
+            { id: 'tx-05', accountId: 'acc-cards', type: 'expense', amountMinor: 32000, categoryId: 'cat-food-coffee', note: '', date: dateOffsetFromNow(2), time: '10:05', origin: 'mobile', status: 'confirmed' },
+            { id: 'tx-06', accountId: 'acc-cards', type: 'expense', amountMinor: 100000, categoryId: 'cat-pers-docs', note: 'Гос пошлины', date: dateOffsetFromNow(3), time: '15:30', origin: 'mobile', status: 'confirmed' },
+            { id: 'tx-07', accountId: 'acc-cards', type: 'income', amountMinor: 4500000, categoryId: 'cat-inc-sal', note: 'Аванс', date: curMDate(15), time: '11:00', origin: 'mobile', status: 'confirmed' },
+            { id: 'tx-08', accountId: 'acc-cards', type: 'expense', amountMinor: 280000, categoryId: 'cat-food-rest', note: 'Ужин с друзьями', date: curMDate(14), time: '21:15', origin: 'mobile', status: 'confirmed' },
+            { id: 'tx-09', accountId: 'acc-crypto', type: 'expense', amountMinor: 2000, categoryId: 'cat-serv-ai', note: 'OpenAI API', date: curMDate(12), time: '18:20', origin: 'agent:hermes', status: 'confirmed' },
+            { id: 'tx-10', accountId: 'acc-cards', type: 'expense', amountMinor: 32000, categoryId: 'cat-food-coffee', note: '', date: curMDate(11), time: '09:40', origin: 'mobile', status: 'confirmed' },
+            { id: 'tx-11', accountId: 'acc-cards', type: 'expense', amountMinor: 100000, categoryId: 'cat-pers-docs', note: 'Гос пошлины', date: curMDate(9), time: '16:10', origin: 'mobile', status: 'confirmed' },
+            { id: 'tx-12', accountId: 'acc-cards', type: 'expense', amountMinor: 89000, categoryId: 'cat-serv-net', note: 'Домашний интернет', date: curMDate(7), time: '12:30', origin: 'agent:hermes', status: 'confirmed' },
+            { id: 'tx-13', accountId: 'acc-cards', type: 'income', amountMinor: 13500000, categoryId: 'cat-inc-sal', note: 'Зарплата', date: curMDate(5), time: '12:00', origin: 'mobile', status: 'confirmed' },
+            { id: 'tx-14', accountId: 'acc-crypto', type: 'expense', amountMinor: 1850, categoryId: 'cat-serv-vps', note: 'Hetzner VPS', date: curMDate(3), time: '07:00', origin: 'mobile', status: 'confirmed' },
+            { id: 'tx-15', accountId: 'acc-cards', type: 'income', amountMinor: 425000, categoryId: 'cat-inc-int', note: 'Проценты на остаток', date: curMDate(1), time: '09:00', origin: 'migration', status: 'confirmed' },
+
+            // Previous month
+            { id: 'tx-16', accountId: 'acc-cards', type: 'expense', amountMinor: 245000, categoryId: 'cat-trans-fuel', note: 'АЗС', date: prevMDate(28), time: '17:50', origin: 'migration', status: 'confirmed' },
+            { id: 'tx-17', accountId: 'acc-crypto', type: 'expense', amountMinor: 2000, categoryId: 'cat-serv-ai', note: 'AI подписка', date: prevMDate(18), time: '10:00', origin: 'migration', status: 'confirmed' },
+            { id: 'tx-18', accountId: 'acc-cards', type: 'income', amountMinor: 15800000, categoryId: 'cat-inc-sal', note: 'Зарплата за прошлый месяц', date: prevMDate(5), time: '12:00', origin: 'migration', status: 'confirmed' },
+          ],
+        };
+      }
+
+      function loadDB() {
+        try {
+          const raw = localStorage.getItem(STORAGE_KEY);
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (parsed && Array.isArray(parsed.accounts) && Array.isArray(parsed.categories) && Array.isArray(parsed.transactions)) {
+              // Resolve first-launch / legacy 'system' value once into a concrete language
+              if (parsed.language !== 'en' && parsed.language !== 'ru') {
+                parsed.language = detectSystemLang();
+              }
+              return parsed;
+            }
+          }
+        } catch (_) {}
+        return getInitialSeed();
+      }
+
+      let db = loadDB();
+
+      function saveDB() {
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
+        } catch (_) {}
+      }
+
+      function renderLanguageMenu() {
+        const active = getActiveLang();
+        const activeMeta = SUPPORTED_LANGUAGES.find((l) => l.code === active) || SUPPORTED_LANGUAGES[1];
+        const valueEl = document.getElementById('settingsLangValue');
+        if (valueEl) valueEl.textContent = activeMeta.native;
+
+        const listEl = document.getElementById('langOptionsList');
+        if (!listEl) return;
+        listEl.innerHTML = SUPPORTED_LANGUAGES.map((item) => {
+          const isSelected = item.code === active;
+          return `
+            <button
+              class="lang-row ${isSelected ? 'selected' : ''}"
+              data-lang-code="${item.code}"
+              type="button"
+              role="radio"
+              aria-checked="${isSelected ? 'true' : 'false'}"
+            >
+              <span class="lang-radio" aria-hidden="true"></span>
+              <span class="lang-texts">
+                <span class="lang-native">${escapeHtml(item.native)}</span>
+                <span class="lang-sub">${escapeHtml(item.english)}</span>
+              </span>
+            </button>
+          `;
+        }).join('');
+      }
+
+      function applyLanguage() {
+        const active = getActiveLang();
+        document.documentElement.lang = active;
+        document.title = t('appTitle');
+
+        document.querySelectorAll('[data-i18n]').forEach((el) => {
+          el.textContent = t(el.dataset.i18n);
+        });
+        document.querySelectorAll('[data-i18n-placeholder]').forEach((el) => {
+          el.placeholder = t(el.dataset.i18nPlaceholder);
+        });
+        document.querySelectorAll('[data-i18n-aria]').forEach((el) => {
+          el.setAttribute('aria-label', t(el.dataset.i18nAria));
+        });
+        document.querySelectorAll('[data-i18n-title]').forEach((el) => {
+          el.setAttribute('title', t(el.dataset.i18nTitle));
+        });
+
+        const decBtn = document.querySelector('.calc-key[data-key=","]');
+        if (decBtn) decBtn.textContent = getDecimalSep();
+
+        renderLanguageMenu();
+      }
+
+      function getCurrentTimeHHMM() {
+        return formatLocalHHMM(new Date());
+      }
+
+      const initNow = new Date();
+      const ui = {
+        accountIndex: 0,
+        type: 'expense',
+        expr: '',
+        selectedParentId: null,
+        selectedChildId: null,
+        manualCategoryLocked: false,
+        isAutofilled: false,
+        note: '',
+        noteExpanded: false,
+        date: getTodayIso(),
+        time: getCurrentTimeHHMM(),
+        autofillTimer: null,
+
+        // History state
+        periodMode: 'this_month', // this_month | last_month | month_step | last_7 | all | custom
+        periodYear: initNow.getFullYear(),
+        periodMonth: initNow.getMonth(),
+        customFrom: formatLocalIsoDate(new Date(initNow.getFullYear(), initNow.getMonth(), 1)),
+        customTo: getTodayIso(),
+        searchOpen: false,
+        searchQuery: '',
+        filters: {
+          accountId: 'all',
+          origin: 'all',
+          type: 'all',
+          parentCatId: 'all',
+          status: 'all',
+        },
+
+        // Category CRUD tab
+        catManageKind: 'expense',
+        editingTxId: null,
+        catPromptMode: null, // 'rename' | 'add_sub'
+        catPromptTargetId: null,
+        catPickerQuery: '',
+        catPickerIndex: 0,
+      };
+
+      // ======================================================================
+      // HELPERS & FORMATTING
+      // ======================================================================
+      function escapeHtml(str) {
+        return String(str || '').replace(/[&<>"']/g, (m) => ({
+          '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+        }[m]));
+      }
+
+      function currencySymbol(code) {
+        return CURRENCY_SYM[code] || code;
+      }
+
+      function formatMoney(minor, currency, showSign = false) {
+        const sign = minor < 0 ? '−' : (showSign && minor > 0 ? '+' : '');
+        const abs = Math.abs(minor);
+        const major = Math.floor(abs / 100);
+        const frac = abs % 100;
+        const majorStr = String(major).replace(/\B(?=(\d{3})+(?!\d))/g, '\u00A0');
+        const fracStr = frac === 0 ? '' : getDecimalSep() + String(frac).padStart(2, '0');
+        return `${sign}${majorStr}${fracStr}\u00A0${currencySymbol(currency)}`;
+      }
+
+      function calcAccountBalanceMinor(acc) {
+        let bal = acc.openingBalanceMinor;
+        for (const tx of db.transactions) {
+          if (tx.accountId !== acc.id || tx.status !== 'confirmed') continue;
+          if (tx.type === 'income') bal += tx.amountMinor;
+          else if (tx.type === 'expense') bal -= tx.amountMinor;
+        }
+        return bal;
+      }
+
+      function getCategoryFullName(catId) {
+        if (!catId) return t('noCategory');
+        const cat = db.categories.find((c) => c.id === catId);
+        if (!cat) return t('noCategory');
+        if (!cat.parentId) return cat.name;
+        const parent = db.categories.find((c) => c.id === cat.parentId);
+        return parent ? `${parent.name} · ${cat.name}` : cat.name;
+      }
+
+      function formatDateHuman(isoDate) {
+        if (isoDate === getTodayIso()) return t('today');
+        if (isoDate === getYesterdayIso()) return t('yesterday');
+        const [y, m, d] = isoDate.split('-').map(Number);
+        const months = t('monthsGen');
+        return getActiveLang() === 'en' ? `${months[m - 1]} ${d}` : `${d} ${months[m - 1]}`;
+      }
+
+      function formatDateTimePill(isoDate, timeStr) {
+        const tm = timeStr || '00:00';
+        if (isoDate === getTodayIso()) return `${t('today')}, ${tm}`;
+        if (isoDate === getYesterdayIso()) return `${t('yesterday')}, ${tm}`;
+        const [y, m, d] = isoDate.split('-').map(Number);
+        const shorts = t('monthsShort');
+        return getActiveLang() === 'en' ? `${shorts[m - 1]} ${d}, ${tm}` : `${d} ${shorts[m - 1]}, ${tm}`;
+      }
+
+      let toastTimer = null;
+      function showToast(msg) {
+        const el = document.getElementById('toast');
+        el.textContent = msg;
+        el.classList.add('show');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+      }
+
+      // ======================================================================
+      // DATE & TIME STEPPERS (FUTURE-GUARDED TO CURRENT MINUTE)
+      // ======================================================================
+      function shiftDateByDays(isoDate, deltaDays) {
+        const [y, m, d] = (isoDate || getTodayIso()).split('-').map(Number);
+        const dt = new Date(y, m - 1, d + deltaDays);
+        return formatLocalIsoDate(dt);
+      }
+
+      function shiftDateTimeByHours(isoDate, hhmm, deltaHours) {
+        const dt = parseLocalDateTime(isoDate, hhmm);
+        dt.setHours(dt.getHours() + deltaHours);
+        return { date: formatLocalIsoDate(dt), time: formatLocalHHMM(dt) };
+      }
+
+      function syncStepperPair(dateInputEl, timeInputEl, datePlusEl, timePlusEl, shouldClamp) {
+        if (!dateInputEl || !timeInputEl) return;
+        let dVal = dateInputEl.value || getTodayIso();
+        let tVal = timeInputEl.value || '00:00';
+        if (shouldClamp) {
+          const clamped = clampToNow(dVal, tVal);
+          if (clamped.clamped) {
+            dVal = clamped.date;
+            tVal = clamped.time;
+            dateInputEl.value = dVal;
+            timeInputEl.value = tVal;
+          }
+        }
+        const nowMs = getNowFloored().getTime();
+        const nextDayMs = parseLocalDateTime(shiftDateByDays(dVal, 1), tVal).getTime();
+        const nextHour = shiftDateTimeByHours(dVal, tVal, 1);
+        const nextHourMs = parseLocalDateTime(nextHour.date, nextHour.time).getTime();
+
+        if (datePlusEl) datePlusEl.disabled = nextDayMs > nowMs;
+        if (timePlusEl) timePlusEl.disabled = nextHourMs > nowMs;
+      }
+
+      function syncDateModalSteppers(shouldClamp) {
+        syncStepperPair(
+          document.getElementById('customDateInput'),
+          document.getElementById('customTimeInput'),
+          document.getElementById('datePlusBtn'),
+          document.getElementById('timePlusBtn'),
+          shouldClamp
+        );
+      }
+
+      function syncEditDateModalSteppers(shouldClamp) {
+        syncStepperPair(
+          document.getElementById('editTxDate'),
+          document.getElementById('editTxTime'),
+          document.getElementById('editDatePlusBtn'),
+          document.getElementById('editTimePlusBtn'),
+          shouldClamp
+        );
+      }
+
+      // ======================================================================
+      // CALCULATOR ENGINE & SMART AUTOFILL BY AMOUNT
+      // ======================================================================
+      function hasOperator(expr) {
+        return /[+\-−×÷]/.test(expr || '');
+      }
+
+      function evaluateExpr(expr) {
+        if (!expr) return { valid: false, minor: 0 };
+        const norm = String(expr)
+          .replace(/,/g, '.')
+          .replace(/−/g, '-')
+          .replace(/×/g, '*')
+          .replace(/÷/g, '/');
+
+        if (/[+\-*/.]$/.test(norm)) return { valid: false, minor: 0 };
+
+        const tokens = [];
+        let numBuf = '';
+        for (let i = 0; i < norm.length; i++) {
+          const ch = norm[i];
+          if ((ch >= '0' && ch <= '9') || ch === '.') {
+            numBuf += ch;
+          } else if ('+-*/'.includes(ch)) {
+            if (!numBuf) return { valid: false, minor: 0 };
+            const n = Number(numBuf);
+            if (!Number.isFinite(n)) return { valid: false, minor: 0 };
+            tokens.push(n, ch);
+            numBuf = '';
+          } else {
+            return { valid: false, minor: 0 };
+          }
+        }
+        if (!numBuf) return { valid: false, minor: 0 };
+        const lastN = Number(numBuf);
+        if (!Number.isFinite(lastN)) return { valid: false, minor: 0 };
+        tokens.push(lastN);
+
+        // Precedence pass 1: multiplication and division
+        const pass1 = [tokens[0]];
+        for (let i = 1; i < tokens.length; i += 2) {
+          const op = tokens[i];
+          const rhs = tokens[i + 1];
+          if (op === '*' || op === '/') {
+            const lhs = pass1.pop();
+            if (op === '/' && rhs === 0) return { valid: false, minor: 0 };
+            pass1.push(op === '*' ? lhs * rhs : lhs / rhs);
+          } else {
+            pass1.push(op, rhs);
+          }
+        }
+
+        // Precedence pass 2: addition and subtraction
+        let result = pass1[0];
+        for (let i = 1; i < pass1.length; i += 2) {
+          const op = pass1[i];
+          const rhs = pass1[i + 1];
+          result = op === '+' ? result + rhs : result - rhs;
+        }
+
+        if (!Number.isFinite(result) || result <= 0) return { valid: false, minor: 0 };
+        const minor = Math.round(result * 100);
+        if (minor <= 0) return { valid: false, minor: 0 };
+        return { valid: true, minor };
+      }
+
+      function minorToExprString(minor) {
+        const abs = Math.abs(Math.round(minor));
+        const major = Math.floor(abs / 100);
+        const frac = abs % 100;
+        if (frac === 0) return String(major);
+        return `${major},${String(frac).padStart(2, '0').replace(/0$/, '')}`;
+      }
+
+      function clearAutofill(lockManual = false) {
+        if (ui.isAutofilled) {
+          ui.selectedParentId = null;
+          ui.selectedChildId = null;
+          ui.note = '';
+          ui.isAutofilled = false;
+        }
+        if (lockManual) ui.manualCategoryLocked = true;
+        renderMetaRow();
+        renderCategoryStrips();
+      }
+
+      function runSmartAutofill(amountMinor) {
+        if (ui.manualCategoryLocked) return;
+        const acc = db.accounts[ui.accountIndex];
+        if (!acc || !amountMinor || amountMinor <= 0) {
+          if (ui.isAutofilled) clearAutofill(false);
+          return;
+        }
+
+        const cutoff = dateOffsetFromNow(90);
+        const matching = db.transactions.filter((tx) =>
+          tx.accountId === acc.id &&
+          tx.type === ui.type &&
+          tx.amountMinor === amountMinor &&
+          tx.categoryId &&
+          tx.date >= cutoff
+        );
+
+        if (matching.length < 2) {
+          if (ui.isAutofilled) clearAutofill(false);
+          return;
+        }
+
+        const catCounts = new Map();
+        for (const tx of matching) {
+          catCounts.set(tx.categoryId, (catCounts.get(tx.categoryId) || 0) + 1);
+        }
+
+        let bestCatId = null;
+        let bestCount = 0;
+        for (const [catId, count] of catCounts.entries()) {
+          if (count > bestCount) {
+            bestCatId = catId;
+            bestCount = count;
+          }
+        }
+
+        if (!bestCatId || bestCount < 2 || bestCount / matching.length < 0.6) {
+          if (ui.isAutofilled) clearAutofill(false);
+          return;
+        }
+
+        const cat = db.categories.find((c) => c.id === bestCatId && c.kind === ui.type);
+        if (!cat) return;
+
+        // Check if a consistent note accompanies this category
+        const catTxs = matching.filter((tx) => tx.categoryId === bestCatId);
+        const noteCounts = new Map();
+        for (const tx of catTxs) {
+          const n = (tx.note || '').trim();
+          if (n) noteCounts.set(n, (noteCounts.get(n) || 0) + 1);
+        }
+        let bestNote = '';
+        let bestNoteCount = 0;
+        for (const [n, c] of noteCounts.entries()) {
+          if (c > bestNoteCount) {
+            bestNote = n;
+            bestNoteCount = c;
+          }
+        }
+        const resolvedNote = (bestNote && bestNoteCount >= 2 && bestNoteCount / catTxs.length >= 0.6) ? bestNote : '';
+
+        if (cat.parentId) {
+          ui.selectedParentId = cat.parentId;
+          ui.selectedChildId = cat.id;
+        } else {
+          ui.selectedParentId = cat.id;
+          ui.selectedChildId = null;
+        }
+        if (!ui.note || ui.isAutofilled) {
+          ui.note = resolvedNote;
+        }
+        ui.isAutofilled = true;
+        renderMetaRow();
+        renderCategoryStrips(true);
+      }
+
+      function triggerAutofillCheck() {
+        clearTimeout(ui.autofillTimer);
+        if (ui.manualCategoryLocked) return;
+        const evalRes = evaluateExpr(ui.expr);
+        if (!evalRes.valid || hasOperator(ui.expr)) {
+          if (ui.isAutofilled) clearAutofill(false);
+          return;
+        }
+        ui.autofillTimer = setTimeout(() => {
+          const latest = evaluateExpr(ui.expr);
+          if (latest.valid && !hasOperator(ui.expr)) {
+            runSmartAutofill(latest.minor);
+          }
+        }, 240);
+      }
+
+      // ======================================================================
+      // THEME, LANGUAGE & MAIN SCREEN RENDERING
+      // ======================================================================
+      function applyTheme() {
+        const theme = db.theme || 'system';
+        document.documentElement.setAttribute('data-theme', theme);
+        document.querySelectorAll('#themeSegmented .seg-btn').forEach((btn) => {
+          btn.classList.toggle('active', btn.dataset.themeVal === theme);
+        });
+      }
+
+      function renderAccountZone() {
+        if (!db.accounts.length) return;
+        if (ui.accountIndex >= db.accounts.length) ui.accountIndex = 0;
+        const acc = db.accounts[ui.accountIndex];
+        document.getElementById('accountName').textContent = acc.name;
+        document.getElementById('accountCurrency').textContent = acc.currency;
+        document.getElementById('accountBalance').textContent = formatMoney(calcAccountBalanceMinor(acc), acc.currency);
+
+        const dotsEl = document.getElementById('accountDots');
+        dotsEl.innerHTML = db.accounts.map((a, i) => `
+          <span class="dot ${i === ui.accountIndex ? 'active' : ''}" data-acc-idx="${i}"></span>
+        `).join('');
+      }
+
+      function renderTypeAndAmount() {
+        const expBtn = document.getElementById('typeExpenseBtn');
+        const incBtn = document.getElementById('typeIncomeBtn');
+        expBtn.className = `type-btn ${ui.type === 'expense' ? 'active-expense' : ''}`;
+        incBtn.className = `type-btn ${ui.type === 'income' ? 'active-income' : ''}`;
+
+        const acc = db.accounts[ui.accountIndex];
+        const cur = acc ? acc.currency : 'RUB';
+        const formulaEl = document.getElementById('formulaLine');
+        const amountEl = document.getElementById('amountDisplay');
+        const submitEl = document.getElementById('submitBtn');
+
+        const isExpr = hasOperator(ui.expr);
+        const evalRes = evaluateExpr(ui.expr);
+
+        if (!ui.expr) {
+          formulaEl.textContent = '';
+          amountEl.textContent = `0\u00A0${currencySymbol(cur)}`;
+          amountEl.className = 'amount-value tabular is-zero';
+        } else if (isExpr) {
+          formulaEl.textContent = ui.expr.replace(/,/g, getDecimalSep()).replace(/([+\-−×÷])/g, ' $1 ');
+          if (evalRes.valid) {
+            amountEl.textContent = formatMoney(evalRes.minor, cur);
+            amountEl.className = `amount-value tabular ${ui.type === 'expense' ? 'is-expense' : 'is-income'}`;
+          } else {
+            amountEl.textContent = '…';
+            amountEl.className = 'amount-value tabular is-zero';
+          }
+        } else {
+          formulaEl.textContent = '';
+          if (evalRes.valid) {
+            amountEl.textContent = formatMoney(evalRes.minor, cur);
+            amountEl.className = `amount-value tabular ${ui.type === 'expense' ? 'is-expense' : 'is-income'}`;
+          } else {
+            amountEl.textContent = `${ui.expr.replace(/,/g, getDecimalSep())}\u00A0${currencySymbol(cur)}`;
+            amountEl.className = 'amount-value tabular is-zero';
+          }
+        }
+
+        submitEl.className = `submit-btn ${ui.type}`;
+        submitEl.disabled = !evalRes.valid;
+        submitEl.textContent = isExpr ? t('calculateAction') : t('saveAction');
+
+        document.getElementById('datePillLabel').textContent = formatDateTimePill(ui.date, ui.time);
+      }
+
+      function renderMetaRow() {
+        const row = document.getElementById('metaRow');
+        let html = '';
+
+        if (ui.isAutofilled && (ui.selectedChildId || ui.selectedParentId)) {
+          const catName = getCategoryFullName(ui.selectedChildId || ui.selectedParentId);
+          html += `
+            <span class="autofill-chip ${ui.type === 'expense' ? 'expense-tone' : ''}">
+              <span>↺ ${escapeHtml(catName)}</span>
+              <button class="autofill-clear" id="clearAutofillBtn" type="button" aria-label="${escapeHtml(t('clearAutofill'))}">×</button>
+            </span>
+          `;
+        }
+
+        if (ui.noteExpanded) {
+          html += `<input class="note-input-inline" id="inlineNoteInput" type="text" placeholder="${escapeHtml(t('commentPlaceholder'))}" value="${escapeHtml(ui.note)}" />`;
+        } else {
+          const label = ui.note ? ui.note : t('addNote');
+          html += `<button class="note-pill ${ui.note ? 'has-note' : ''}" id="openNoteInlineBtn" type="button">${escapeHtml(label)}</button>`;
+        }
+
+        row.innerHTML = html;
+
+        const clearBtn = document.getElementById('clearAutofillBtn');
+        if (clearBtn) {
+          clearBtn.onclick = () => clearAutofill(true);
+        }
+
+        const openNoteBtn = document.getElementById('openNoteInlineBtn');
+        if (openNoteBtn) {
+          openNoteBtn.onclick = () => {
+            ui.noteExpanded = true;
+            renderMetaRow();
+            const inp = document.getElementById('inlineNoteInput');
+            if (inp) inp.focus();
+          };
+        }
+
+        const noteInp = document.getElementById('inlineNoteInput');
+        if (noteInp) {
+          noteInp.oninput = (e) => {
+            ui.note = e.target.value;
+          };
+          noteInp.onblur = () => {
+            ui.noteExpanded = false;
+            renderMetaRow();
+          };
+          noteInp.onkeydown = (e) => {
+            if (e.key === 'Enter' || e.key === 'Escape') {
+              ui.noteExpanded = false;
+              renderMetaRow();
+            }
+          };
+        }
+      }
+
+      function handleCalcKey(key) {
+        const ops = ['+', '−', '×', '÷'];
+        if (key === '⌫') {
+          if (!ui.expr) return;
+          ui.expr = ui.expr.slice(0, -1);
+          if (!ui.expr && ui.isAutofilled) {
+            clearAutofill(false);
+          }
+          renderTypeAndAmount();
+          triggerAutofillCheck();
+          return;
+        }
+        if (ops.includes(key)) {
+          if (!ui.expr) return;
+          const last = ui.expr.slice(-1);
+          if (ops.includes(last) || last === ',') {
+            ui.expr = ui.expr.slice(0, -1) + key;
+          } else {
+            ui.expr += key;
+          }
+          renderTypeAndAmount();
+          return;
+        }
+        if (key === ',') {
+          const parts = ui.expr.split(/[+\-−×÷]/);
+          const currentNum = parts[parts.length - 1];
+          if (currentNum.includes(',')) return;
+          ui.expr += currentNum === '' ? '0,' : ',';
+          renderTypeAndAmount();
+          return;
+        }
+        if (/^\d$/.test(key)) {
+          const parts = ui.expr.split(/[+\-−×÷]/);
+          const currentNum = parts[parts.length - 1];
+          const decIdx = currentNum.indexOf(',');
+          if (decIdx !== -1 && currentNum.length - decIdx > 2) return;
+          if (decIdx === -1 && currentNum.length >= 9) return;
+          if (currentNum === '0') {
+            ui.expr = ui.expr.slice(0, -1) + key;
+          } else {
+            ui.expr += key;
+          }
+          renderTypeAndAmount();
+          triggerAutofillCheck();
+        }
+      }
+
+      // Date & Time Modal Handlers
+      document.getElementById('datePillBtn').onclick = () => {
+        document.getElementById('customDateInput').value = ui.date;
+        document.getElementById('customTimeInput').value = ui.time || getCurrentTimeHHMM();
+        syncDateModalSteppers(false);
+        document.getElementById('dateModal').classList.add('open');
+      };
+      document.getElementById('closeDateModalBtn').onclick = () => {
+        document.getElementById('dateModal').classList.remove('open');
+      };
+      document.getElementById('dateMinusBtn').onclick = () => {
+        const dInp = document.getElementById('customDateInput');
+        dInp.value = shiftDateByDays(dInp.value, -1);
+        syncDateModalSteppers(false);
+      };
+      document.getElementById('datePlusBtn').onclick = () => {
+        const dInp = document.getElementById('customDateInput');
+        const tInp = document.getElementById('customTimeInput');
+        const candidateDate = shiftDateByDays(dInp.value, 1);
+        if (parseLocalDateTime(candidateDate, tInp.value).getTime() <= getNowFloored().getTime()) {
+          dInp.value = candidateDate;
+        }
+        syncDateModalSteppers(false);
+      };
+      document.getElementById('timeMinusBtn').onclick = () => {
+        const dInp = document.getElementById('customDateInput');
+        const tInp = document.getElementById('customTimeInput');
+        const next = shiftDateTimeByHours(dInp.value, tInp.value, -1);
+        dInp.value = next.date;
+        tInp.value = next.time;
+        syncDateModalSteppers(false);
+      };
+      document.getElementById('timePlusBtn').onclick = () => {
+        const dInp = document.getElementById('customDateInput');
+        const tInp = document.getElementById('customTimeInput');
+        const next = shiftDateTimeByHours(dInp.value, tInp.value, 1);
+        if (parseLocalDateTime(next.date, next.time).getTime() <= getNowFloored().getTime()) {
+          dInp.value = next.date;
+          tInp.value = next.time;
+        }
+        syncDateModalSteppers(false);
+      };
+      document.getElementById('pickNowTimeBtn').onclick = () => {
+        document.getElementById('customDateInput').value = getTodayIso();
+        document.getElementById('customTimeInput').value = getCurrentTimeHHMM();
+        syncDateModalSteppers(false);
+      };
+      document.getElementById('customDateInput').addEventListener('input', () => syncDateModalSteppers(true));
+      document.getElementById('customDateInput').addEventListener('change', () => syncDateModalSteppers(true));
+      document.getElementById('customTimeInput').addEventListener('input', () => syncDateModalSteppers(true));
+      document.getElementById('customTimeInput').addEventListener('change', () => syncDateModalSteppers(true));
+      document.getElementById('applyDateBtn').onclick = () => {
+        const clamped = clampToNow(
+          document.getElementById('customDateInput').value || getTodayIso(),
+          document.getElementById('customTimeInput').value || getCurrentTimeHHMM()
+        );
+        ui.date = clamped.date;
+        ui.time = clamped.time;
+        document.getElementById('dateModal').classList.remove('open');
+        renderTypeAndAmount();
+      };
+
+      document.getElementById('calcGrid').addEventListener('click', (e) => {
+        const btn = e.target.closest('.calc-key');
+        if (!btn) return;
+        handleCalcKey(btn.dataset.key);
+      });
+
+      document.getElementById('prevAccountBtn').onclick = () => switchAccount(-1);
+      document.getElementById('nextAccountBtn').onclick = () => switchAccount(1);
+      document.getElementById('typeExpenseBtn').onclick = () => switchType('expense');
+      document.getElementById('typeIncomeBtn').onclick = () => switchType('income');
+
+      function updateCarouselEdges(stripEl, wrapEl) {
+        if (!stripEl || !wrapEl) return;
+        const maxScroll = stripEl.scrollWidth - stripEl.clientWidth;
+        const hasLeft = stripEl.scrollLeft > 4;
+        const hasRight = maxScroll > 4 && stripEl.scrollLeft < maxScroll - 4;
+        wrapEl.classList.toggle('has-more-left', hasLeft);
+        wrapEl.classList.toggle('has-more-right', hasRight);
+      }
+
+      function scrollChipIntoStrip(stripEl, chipEl) {
+        if (!stripEl || !chipEl) return;
+        const stripRect = stripEl.getBoundingClientRect();
+        const chipRect = chipEl.getBoundingClientRect();
+        const targetLeft =
+          stripEl.scrollLeft +
+          (chipRect.left - stripRect.left) -
+          (stripEl.clientWidth - chipRect.width) / 2;
+        const maxScroll = Math.max(0, stripEl.scrollWidth - stripEl.clientWidth);
+        const clampedLeft = Math.max(0, Math.min(maxScroll, targetLeft));
+        stripEl.scrollTo({ left: clampedLeft, behavior: 'smooth' });
+      }
+
+      function initCarouselBehavior(stripEl, wrapEl) {
+        if (!stripEl || !wrapEl) return;
+        let isDown = false;
+        let didDrag = false;
+        let startX = 0;
+        let startScroll = 0;
+
+        stripEl.addEventListener('scroll', () => updateCarouselEdges(stripEl, wrapEl), { passive: true });
+
+        // Horizontal wheel scrolling for desktop preview
+        stripEl.addEventListener('wheel', (e) => {
+          if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && stripEl.scrollWidth > stripEl.clientWidth) {
+            e.preventDefault();
+            stripEl.scrollLeft += e.deltaY;
+          }
+        }, { passive: false });
+
+        // Mouse drag-to-scroll for desktop preview
+        stripEl.addEventListener('mousedown', (e) => {
+          isDown = true;
+          didDrag = false;
+          startX = e.clientX;
+          startScroll = stripEl.scrollLeft;
+          stripEl.classList.add('is-dragging');
+        });
+
+        window.addEventListener('mousemove', (e) => {
+          if (!isDown) return;
+          const dx = e.clientX - startX;
+          if (Math.abs(dx) > 5) didDrag = true;
+          if (didDrag) {
+            stripEl.scrollLeft = startScroll - dx;
+          }
+        });
+
+        window.addEventListener('mouseup', () => {
+          if (!isDown) return;
+          isDown = false;
+          stripEl.classList.remove('is-dragging');
+          if (didDrag) {
+            setTimeout(() => { didDrag = false; }, 40);
+          }
+        });
+
+        // Prevent accidental click on chip right after drag-scrolling
+        stripEl.addEventListener('click', (e) => {
+          if (didDrag) {
+            e.preventDefault();
+            e.stopPropagation();
+          }
+        }, true);
+      }
+
+      function renderCategoryStrips(scrollSelectedIntoView = false) {
+        const parentWrap = document.getElementById('parentCatWrap');
+        const parentStrip = document.getElementById('parentCatStrip');
+        const childWrap = document.getElementById('childCatWrap');
+        const childStrip = document.getElementById('childCatStrip');
+        const selClass = ui.type === 'expense' ? 'selected-expense' : 'selected-income';
+
+        const roots = db.categories.filter((c) => c.kind === ui.type && !c.parentId);
+        parentStrip.innerHTML = roots.map((c) => `
+          <button class="cat-chip ${ui.selectedParentId === c.id ? selClass : ''}" data-parent-id="${c.id}" type="button">
+            ${escapeHtml(c.name)}
+          </button>
+        `).join('');
+
+        parentStrip.querySelectorAll('.cat-chip').forEach((btn) => {
+          btn.onclick = () => {
+            const id = btn.dataset.parentId;
+            if (ui.selectedParentId === id) {
+              ui.selectedParentId = null;
+              ui.selectedChildId = null;
+            } else {
+              ui.selectedParentId = id;
+              ui.selectedChildId = null;
+            }
+            ui.manualCategoryLocked = true;
+            ui.isAutofilled = false;
+            renderMetaRow();
+            renderCategoryStrips(true);
+          };
+        });
+
+        const children = ui.selectedParentId
+          ? db.categories.filter((c) => c.parentId === ui.selectedParentId)
+          : [];
+
+        if (children.length > 0) {
+          childWrap.style.display = 'block';
+          childStrip.innerHTML = children.map((c) => `
+            <button class="subcat-chip ${ui.selectedChildId === c.id ? selClass : ''}" data-child-id="${c.id}" type="button">
+              ${escapeHtml(c.name)}
+            </button>
+          `).join('');
+          childStrip.querySelectorAll('.subcat-chip').forEach((btn) => {
+            btn.onclick = () => {
+              const id = btn.dataset.childId;
+              ui.selectedChildId = ui.selectedChildId === id ? null : id;
+              ui.manualCategoryLocked = true;
+              ui.isAutofilled = false;
+              renderMetaRow();
+              renderCategoryStrips(true);
+            };
+          });
+        } else {
+          childWrap.style.display = 'none';
+          childStrip.innerHTML = '';
+        }
+
+        requestAnimationFrame(() => {
+          if (scrollSelectedIntoView) {
+            const activeParent = parentStrip.querySelector(`.${selClass}`);
+            if (activeParent) scrollChipIntoStrip(parentStrip, activeParent);
+            const activeChild = childStrip.querySelector(`.${selClass}`);
+            if (activeChild) scrollChipIntoStrip(childStrip, activeChild);
+          }
+          updateCarouselEdges(parentStrip, parentWrap);
+          if (children.length > 0) updateCarouselEdges(childStrip, childWrap);
+        });
+      }
+
+      // ======================================================================
+      // ALL CATEGORIES PICKER MODAL (LIVE SEARCH + KEYBOARD NAV)
+      // ======================================================================
+      function selectCategoryFromPicker(parentId, childId) {
+        ui.selectedParentId = parentId;
+        ui.selectedChildId = childId || null;
+        ui.manualCategoryLocked = true;
+        ui.isAutofilled = false;
+        document.getElementById('catPickerModal').classList.remove('open');
+        renderMetaRow();
+        renderCategoryStrips(true);
+      }
+
+      function getCatPickerSearchMatches(query) {
+        const q = query.trim().toLowerCase();
+        const roots = db.categories.filter((c) => c.kind === ui.type && !c.parentId);
+        const matches = [];
+
+        for (const root of roots) {
+          const rootMatches = root.name.toLowerCase().includes(q);
+          if (rootMatches) {
+            matches.push({ parentId: root.id, childId: null, title: root.name, subtitle: t('rootCategory') });
+          }
+          const kids = db.categories.filter((c) => c.parentId === root.id);
+          for (const kid of kids) {
+            if (kid.name.toLowerCase().includes(q) || rootMatches) {
+              matches.push({ parentId: root.id, childId: kid.id, title: kid.name, subtitle: root.name });
+            }
+          }
+        }
+        return matches;
+      }
+
+      function renderCatPickerList() {
+        const listEl = document.getElementById('catPickerList');
+        const selClass = ui.type === 'expense' ? 'selected-expense' : 'selected-income';
+        const q = ui.catPickerQuery.trim();
+
+        if (!q) {
+          const roots = db.categories.filter((c) => c.kind === ui.type && !c.parentId);
+          if (roots.length === 0) {
+            listEl.innerHTML = `<div class="empty-state">${escapeHtml(t('noCategories'))}</div>`;
+            return;
+          }
+          listEl.innerHTML = roots.map((r) => {
+            const kids = db.categories.filter((c) => c.parentId === r.id);
+            const isRootSelected = ui.selectedParentId === r.id && !ui.selectedChildId;
+            return `
+              <div class="cat-picker-group">
+                <button class="cat-picker-root ${isRootSelected ? selClass : ''}" data-pick-parent="${r.id}" data-pick-child="" type="button">
+                  <span>${escapeHtml(r.name)}</span>
+                  ${isRootSelected ? '<span>✓</span>' : ''}
+                </button>
+                ${kids.length > 0 ? `
+                  <div class="cat-picker-sub-wrap">
+                    ${kids.map((k) => {
+                      const isKidSelected = ui.selectedChildId === k.id;
+                      return `
+                        <button class="cat-picker-sub ${isKidSelected ? selClass : ''}" data-pick-parent="${r.id}" data-pick-child="${k.id}" type="button">
+                          ${escapeHtml(k.name)}
+                        </button>
+                      `;
+                    }).join('')}
+                  </div>
+                ` : ''}
+              </div>
+            `;
+          }).join('');
+        } else {
+          const matches = getCatPickerSearchMatches(q);
+          if (matches.length === 0) {
+            listEl.innerHTML = `<div class="empty-state">${escapeHtml(t('catNotFound', { q }))}</div>`;
+            return;
+          }
+          if (ui.catPickerIndex >= matches.length) ui.catPickerIndex = 0;
+          if (ui.catPickerIndex < 0) ui.catPickerIndex = matches.length - 1;
+
+          listEl.innerHTML = matches.map((m, idx) => {
+            const isSelected = ui.selectedParentId === m.parentId && (ui.selectedChildId || null) === (m.childId || null);
+            return `
+              <button
+                class="cat-picker-match ${idx === ui.catPickerIndex ? 'is-highlighted' : ''}"
+                data-pick-parent="${m.parentId}"
+                data-pick-child="${m.childId || ''}"
+                type="button"
+              >
+                <div class="cat-picker-match-main">
+                  <span class="cat-picker-match-title">${escapeHtml(m.title)}</span>
+                  <span class="cat-picker-match-sub">${escapeHtml(m.subtitle)}</span>
+                </div>
+                ${isSelected ? '<span>✓</span>' : ''}
+              </button>
+            `;
+          }).join('');
+        }
+
+        listEl.querySelectorAll('[data-pick-parent]').forEach((btn) => {
+          btn.onclick = () => selectCategoryFromPicker(btn.dataset.pickParent, btn.dataset.pickChild || null);
+        });
+      }
+
+      document.getElementById('openCatPickerBtn').onclick = () => {
+        ui.catPickerQuery = '';
+        ui.catPickerIndex = 0;
+        const typeLabel = ui.type === 'expense' ? t('expense') : t('income');
+        document.getElementById('catPickerTitle').textContent = `${t('categories')} · ${typeLabel}`;
+        const inp = document.getElementById('catPickerSearchInput');
+        inp.value = '';
+        renderCatPickerList();
+        document.getElementById('catPickerModal').classList.add('open');
+        // Synchronous focus inside user gesture enables virtual keyboard auto-open on mobile
+        inp.focus();
+        setTimeout(() => inp.focus(), 60);
+      };
+
+      document.getElementById('closeCatPickerBtn').onclick = () => {
+        document.getElementById('catPickerModal').classList.remove('open');
+      };
+
+      document.getElementById('catPickerSearchInput').addEventListener('input', (e) => {
+        ui.catPickerQuery = e.target.value;
+        ui.catPickerIndex = 0;
+        renderCatPickerList();
+      });
+
+      document.getElementById('catPickerSearchInput').addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+          document.getElementById('catPickerModal').classList.remove('open');
+          return;
+        }
+        const q = ui.catPickerQuery.trim();
+        if (!q) return;
+        const matches = getCatPickerSearchMatches(q);
+        if (matches.length === 0) return;
+
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          ui.catPickerIndex = (ui.catPickerIndex + 1) % matches.length;
+          renderCatPickerList();
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          ui.catPickerIndex = (ui.catPickerIndex - 1 + matches.length) % matches.length;
+          renderCatPickerList();
+        } else if (e.key === 'Enter') {
+          e.preventDefault();
+          const chosen = matches[ui.catPickerIndex] || matches[0];
+          selectCategoryFromPicker(chosen.parentId, chosen.childId);
+        }
+      });
+
+      function renderAllMain() {
+        renderAccountZone();
+        renderTypeAndAmount();
+        renderMetaRow();
+        renderCategoryStrips();
+      }
+      function attachHorizontalSwipe(el, onLeft, onRight, ignoreSelector = null) {
+        let startX = 0, startY = 0, dragging = false;
+        const shouldIgnore = (target) => ignoreSelector && target && target.closest(ignoreSelector);
+        const onStart = (x, y) => { startX = x; startY = y; dragging = true; };
+        const onEnd = (x, y) => {
+          if (!dragging) return;
+          dragging = false;
+          const dx = x - startX;
+          const dy = y - startY;
+          if (Math.abs(dx) > 42 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+            if (dx < 0) onLeft();
+            else onRight();
+          }
+        };
+        el.addEventListener('touchstart', (e) => {
+          if (shouldIgnore(e.target)) return;
+          onStart(e.touches[0].clientX, e.touches[0].clientY);
+        }, { passive: true });
+        el.addEventListener('touchend', (e) => onEnd(e.changedTouches[0].clientX, e.changedTouches[0].clientY), { passive: true });
+        el.addEventListener('mousedown', (e) => {
+          if (e.target.closest('button, input') || shouldIgnore(e.target)) return;
+          onStart(e.clientX, e.clientY);
+        });
+        el.addEventListener('mouseup', (e) => onEnd(e.clientX, e.clientY));
+      }
+
+      function switchAccount(delta) {
+        if (db.accounts.length < 2) return;
+        ui.accountIndex = (ui.accountIndex + delta + db.accounts.length) % db.accounts.length;
+        ui.manualCategoryLocked = false;
+        ui.isAutofilled = false;
+        const card = document.getElementById('accountCard');
+        card.style.transform = `translateX(${delta > 0 ? '-10px' : '10px'})`;
+        setTimeout(() => { card.style.transform = 'translateX(0)'; }, 120);
+        renderAllMain();
+        triggerAutofillCheck();
+      }
+
+      function switchType(newType) {
+        if (ui.type === newType) return;
+        ui.type = newType;
+        ui.selectedParentId = null;
+        ui.selectedChildId = null;
+        ui.manualCategoryLocked = false;
+        ui.isAutofilled = false;
+        renderAllMain();
+        triggerAutofillCheck();
+      }
+
+      attachHorizontalSwipe(
+        document.getElementById('accountSwipeZone'),
+        () => switchAccount(1),
+        () => switchAccount(-1)
+      );
+
+      attachHorizontalSwipe(
+        document.getElementById('typeSwipeZone'),
+        () => switchType('income'),
+        () => switchType('expense'),
+        '.cat-section'
+      );
+
+      initCarouselBehavior(document.getElementById('parentCatStrip'), document.getElementById('parentCatWrap'));
+      initCarouselBehavior(document.getElementById('childCatStrip'), document.getElementById('childCatWrap'));
+      window.addEventListener('resize', () => {
+        updateCarouselEdges(document.getElementById('parentCatStrip'), document.getElementById('parentCatWrap'));
+        updateCarouselEdges(document.getElementById('childCatStrip'), document.getElementById('childCatWrap'));
+      });
+
+      document.getElementById('submitBtn').onclick = () => {
+        const evalRes = evaluateExpr(ui.expr);
+        if (!evalRes.valid) return;
+
+        if (hasOperator(ui.expr)) {
+          ui.expr = minorToExprString(evalRes.minor);
+          renderTypeAndAmount();
+          runSmartAutofill(evalRes.minor);
+          return;
+        }
+
+        const acc = db.accounts[ui.accountIndex];
+        const catId = ui.selectedChildId || ui.selectedParentId || null;
+        const newTx = {
+          id: 'tx-' + Date.now(),
+          accountId: acc.id,
+          type: ui.type,
+          amountMinor: evalRes.minor,
+          categoryId: catId,
+          note: ui.note.trim(),
+          date: ui.date,
+          time: ui.time || getCurrentTimeHHMM(),
+          origin: 'mobile',
+          status: 'confirmed',
+        };
+        db.transactions.unshift(newTx);
+        saveDB();
+
+        const sign = ui.type === 'expense' ? '−' : '+';
+        showToast(t('toastSaved', { val: `${sign}${formatMoney(evalRes.minor, acc.currency)}` }));
+
+        ui.expr = '';
+        ui.selectedParentId = null;
+        ui.selectedChildId = null;
+        ui.manualCategoryLocked = false;
+        ui.isAutofilled = false;
+        ui.note = '';
+        ui.noteExpanded = false;
+        ui.time = getCurrentTimeHHMM();
+        renderAllMain();
+      };
+
+      // Physical keyboard support on Main screen
+      document.addEventListener('keydown', (e) => {
+        if (document.activeElement && ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName)) return;
+        if (document.querySelector('.slide-screen.open, .modal-backdrop.open')) return;
+        if (e.key >= '0' && e.key <= '9') handleCalcKey(e.key);
+        else if (e.key === ',' || e.key === '.') handleCalcKey(',');
+        else if (e.key === '+') handleCalcKey('+');
+        else if (e.key === '-') handleCalcKey('−');
+        else if (e.key === '*') handleCalcKey('×');
+        else if (e.key === '/') { e.preventDefault(); handleCalcKey('÷'); }
+        else if (e.key === 'Backspace') handleCalcKey('⌫');
+        else if (e.key === 'Enter' || e.key === '=') {
+          e.preventDefault();
+          document.getElementById('submitBtn').click();
+        }
+      });
+
+      // ======================================================================
+      // HISTORY SCREEN, FILTERS & EDIT MODAL
+      // ======================================================================
+      function getPeriodBounds() {
+        const now = new Date();
+        const curY = now.getFullYear();
+        const curM = now.getMonth();
+
+        if (ui.periodMode === 'all') return { from: null, to: null, label: t('allTime'), canStep: false };
+        if (ui.periodMode === 'last_7') return { from: dateOffsetFromNow(6), to: getTodayIso(), label: t('last7Days'), canStep: false };
+        if (ui.periodMode === 'custom') return { from: ui.customFrom, to: ui.customTo, label: `${ui.customFrom} — ${ui.customTo}`, canStep: false };
+
+        let y = ui.periodYear, m = ui.periodMonth;
+        if (ui.periodMode === 'this_month') { y = curY; m = curM; }
+        else if (ui.periodMode === 'last_month') {
+          const prev = new Date(curY, curM - 1, 1);
+          y = prev.getFullYear();
+          m = prev.getMonth();
+        }
+
+        const mm = String(m + 1).padStart(2, '0');
+        const lastDay = new Date(y, m + 1, 0).getDate();
+        const suffix = (y === curY && m === curM) ? t('thisMonthSuffix') : '';
+        return {
+          from: `${y}-${mm}-01`,
+          to: `${y}-${mm}-${String(lastDay).padStart(2, '0')}`,
+          label: `${t('monthsNom')[m]} ${y}${suffix}`,
+          canStep: true,
+          y, m
+        };
+      }
+
+      function countActiveFilters() {
+        let n = 0;
+        for (const v of Object.values(ui.filters)) if (v !== 'all') n++;
+        return n;
+      }
+
+      function getFilteredTransactions() {
+        const bounds = getPeriodBounds();
+        const q = ui.searchQuery.trim().toLowerCase();
+
+        return db.transactions
+          .filter((tx) => {
+            if (bounds.from && tx.date < bounds.from) return false;
+            if (bounds.to && tx.date > bounds.to) return false;
+            if (ui.filters.accountId !== 'all' && tx.accountId !== ui.filters.accountId) return false;
+            if (ui.filters.origin !== 'all' && tx.origin !== ui.filters.origin) return false;
+            if (ui.filters.type !== 'all' && tx.type !== ui.filters.type) return false;
+            if (ui.filters.status !== 'all' && tx.status !== ui.filters.status) return false;
+            if (ui.filters.parentCatId !== 'all') {
+              const cat = db.categories.find((c) => c.id === tx.categoryId);
+              const rootId = cat ? (cat.parentId || cat.id) : null;
+              if (rootId !== ui.filters.parentCatId) return false;
+            }
+            if (q) {
+              const catName = getCategoryFullName(tx.categoryId).toLowerCase();
+              const note = (tx.note || '').toLowerCase();
+              const amt = String(tx.amountMinor / 100);
+              if (!catName.includes(q) && !note.includes(q) && !amt.includes(q)) return false;
+            }
+            return true;
+          })
+          .sort((a, b) => {
+            const dCmp = b.date.localeCompare(a.date);
+            if (dCmp !== 0) return dCmp;
+            return (b.time || '00:00').localeCompare(a.time || '00:00');
+          });
+      }
+
+      function renderHistory() {
+        const bounds = getPeriodBounds();
+        document.getElementById('periodLabelText').textContent = bounds.label;
+        document.getElementById('prevPeriodBtn').disabled = !bounds.canStep;
+        document.getElementById('nextPeriodBtn').disabled = !bounds.canStep;
+
+        const activeCount = countActiveFilters();
+        const badge = document.getElementById('filterCountBadge');
+        badge.style.display = activeCount > 0 ? 'inline-flex' : 'none';
+        badge.textContent = String(activeCount);
+
+        // Active filter chips
+        const chipsEl = document.getElementById('activeFilterChips');
+        const chips = [];
+        if (ui.filters.accountId !== 'all') {
+          const acc = db.accounts.find((a) => a.id === ui.filters.accountId);
+          chips.push({ key: 'accountId', label: t('chipAccount', { val: acc ? acc.name : '' }) });
+        }
+        if (ui.filters.origin !== 'all') chips.push({ key: 'origin', label: t('chipOrigin', { val: ui.filters.origin }) });
+        if (ui.filters.type !== 'all') chips.push({ key: 'type', label: ui.filters.type === 'expense' ? t('expensesPlural') : t('incomesPlural') });
+        if (ui.filters.parentCatId !== 'all') {
+          const cat = db.categories.find((c) => c.id === ui.filters.parentCatId);
+          chips.push({ key: 'parentCatId', label: t('chipCat', { val: cat ? cat.name : '' }) });
+        }
+        if (ui.filters.status !== 'all') chips.push({ key: 'status', label: t('chipStatus', { val: ui.filters.status }) });
+
+        if (chips.length > 0) {
+          chipsEl.style.display = 'flex';
+          chipsEl.innerHTML = chips.map((c) => `
+            <button class="active-filter-chip" data-clear-filter="${c.key}" type="button">
+              <span>${escapeHtml(c.label)}</span>
+              <span>×</span>
+            </button>
+          `).join('');
+          chipsEl.querySelectorAll('.active-filter-chip').forEach((btn) => {
+            btn.onclick = () => {
+              ui.filters[btn.dataset.clearFilter] = 'all';
+              renderHistory();
+            };
+          });
+        } else {
+          chipsEl.style.display = 'none';
+          chipsEl.innerHTML = '';
+        }
+
+        const list = getFilteredTransactions();
+
+        // Currency-separated summary (NEVER sum RUB + USD)
+        const byCur = new Map();
+        for (const tx of list) {
+          if (tx.status !== 'confirmed') continue;
+          const acc = db.accounts.find((a) => a.id === tx.accountId);
+          const cur = acc ? acc.currency : 'RUB';
+          if (!byCur.has(cur)) byCur.set(cur, { inc: 0, exp: 0 });
+          const entry = byCur.get(cur);
+          if (tx.type === 'income') entry.inc += tx.amountMinor;
+          else entry.exp += tx.amountMinor;
+        }
+
+        const summaryEl = document.getElementById('historySummary');
+        if (byCur.size === 0) {
+          summaryEl.innerHTML = '';
+        } else {
+          summaryEl.innerHTML = Array.from(byCur.entries()).map(([cur, vals]) => {
+            const net = vals.inc - vals.exp;
+            return `
+              <div class="currency-summary-card">
+                <div class="summary-top">
+                  <span class="currency-badge">${cur}</span>
+                  <span class="summary-net tabular">${formatMoney(net, cur, true)}</span>
+                </div>
+                <div class="summary-grid tabular">
+                  <span>${escapeHtml(t('summaryIncome'))} <span class="summary-inc">${formatMoney(vals.inc, cur)}</span></span>
+                  <span>${escapeHtml(t('summaryExpense'))} <span class="summary-exp">${formatMoney(vals.exp, cur)}</span></span>
+                </div>
+              </div>
+            `;
+          }).join('');
+        }
+
+        // Group by day
+        const listEl = document.getElementById('historyList');
+        if (list.length === 0) {
+          listEl.innerHTML = `<div class="empty-state">${escapeHtml(t('noTransactionsPeriod'))}</div>`;
+          return;
+        }
+
+        const groups = new Map();
+        for (const tx of list) {
+          if (!groups.has(tx.date)) groups.set(tx.date, []);
+          groups.get(tx.date).push(tx);
+        }
+
+        listEl.innerHTML = Array.from(groups.entries()).map(([date, items]) => `
+          <div class="day-group">
+            <div class="day-header">${escapeHtml(formatDateHuman(date))}</div>
+            ${items.map((tx) => {
+              const acc = db.accounts.find((a) => a.id === tx.accountId);
+              const cur = acc ? acc.currency : 'RUB';
+              const originBadge = tx.origin && tx.origin !== 'mobile'
+                ? `<span class="badge-origin">${escapeHtml(tx.origin.replace(/^agent:/, ''))}</span>`
+                : '';
+              const draftBadge = tx.status === 'draft'
+                ? `<span class="badge-draft">draft</span>`
+                : '';
+              const sign = tx.type === 'income' ? '+' : '−';
+              return `
+                <button class="tx-item" data-tx-id="${tx.id}" type="button">
+                  <div class="tx-left">
+                    <div class="tx-title-row">
+                      <span class="tx-cat">${escapeHtml(getCategoryFullName(tx.categoryId))}</span>
+                      ${originBadge}
+                      ${draftBadge}
+                    </div>
+                    <div class="tx-sub-line">
+                      <span class="tabular">${escapeHtml(tx.time || '00:00')}</span>
+                      <span>· ${escapeHtml(acc ? acc.name : '')}</span>
+                      ${tx.note ? `<span>· ${escapeHtml(tx.note)}</span>` : ''}
+                    </div>
+                  </div>
+                  <div class="tx-amount tabular ${tx.type}">${sign}${formatMoney(tx.amountMinor, cur)}</div>
+                </button>
+              `;
+            }).join('')}
+          </div>
+        `).join('');
+
+        listEl.querySelectorAll('.tx-item').forEach((btn) => {
+          btn.onclick = () => openEditTxModal(btn.dataset.txId);
+        });
+      }
+
+      document.getElementById('openHistoryBtn').onclick = () => {
+        renderHistory();
+        document.getElementById('historyScreen').classList.add('open');
+      };
+      document.getElementById('closeHistoryBtn').onclick = () => {
+        document.getElementById('historyDropdown').classList.remove('open');
+        document.getElementById('historyScreen').classList.remove('open');
+      };
+
+      document.getElementById('toggleSearchBtn').onclick = () => {
+        ui.searchOpen = !ui.searchOpen;
+        const wrap = document.getElementById('searchBarWrap');
+        wrap.classList.toggle('open', ui.searchOpen);
+        if (ui.searchOpen) document.getElementById('historySearchInput').focus();
+        else { ui.searchQuery = ''; document.getElementById('historySearchInput').value = ''; renderHistory(); }
+      };
+
+      document.getElementById('historySearchInput').oninput = (e) => {
+        ui.searchQuery = e.target.value;
+        renderHistory();
+      };
+
+      document.getElementById('historyMenuBtn').onclick = (e) => {
+        e.stopPropagation();
+        document.getElementById('historyDropdown').classList.toggle('open');
+      };
+      document.addEventListener('click', () => document.getElementById('historyDropdown').classList.remove('open'));
+
+      document.getElementById('prevPeriodBtn').onclick = () => {
+        const b = getPeriodBounds();
+        if (!b.canStep) return;
+        ui.periodMode = 'month_step';
+        ui.periodYear = b.m === 0 ? b.y - 1 : b.y;
+        ui.periodMonth = b.m === 0 ? 11 : b.m - 1;
+        renderHistory();
+      };
+      document.getElementById('nextPeriodBtn').onclick = () => {
+        const b = getPeriodBounds();
+        if (!b.canStep) return;
+        ui.periodMode = 'month_step';
+        ui.periodYear = b.m === 11 ? b.y + 1 : b.y;
+        ui.periodMonth = b.m === 11 ? 0 : b.m + 1;
+        renderHistory();
+      };
+
+      // Period modal
+      document.getElementById('openPeriodModalBtn').onclick = () => {
+        document.getElementById('periodFromInput').value = ui.customFrom;
+        document.getElementById('periodToInput').value = ui.customTo;
+        document.querySelectorAll('#periodPresetBtns .quick-date-btn').forEach((btn) => {
+          btn.classList.toggle('active', btn.dataset.preset === ui.periodMode);
+        });
+        document.getElementById('periodModal').classList.add('open');
+      };
+      document.getElementById('closePeriodModalBtn').onclick = () => document.getElementById('periodModal').classList.remove('open');
+      document.getElementById('periodPresetBtns').addEventListener('click', (e) => {
+        const btn = e.target.closest('.quick-date-btn');
+        if (!btn) return;
+        const now = new Date();
+        ui.periodMode = btn.dataset.preset;
+        if (ui.periodMode === 'this_month') {
+          ui.periodYear = now.getFullYear();
+          ui.periodMonth = now.getMonth();
+        } else if (ui.periodMode === 'last_month') {
+          const prev = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+          ui.periodYear = prev.getFullYear();
+          ui.periodMonth = prev.getMonth();
+        }
+        document.getElementById('periodModal').classList.remove('open');
+        renderHistory();
+      });
+      document.getElementById('applyCustomPeriodBtn').onclick = () => {
+        const now = new Date();
+        ui.customFrom = document.getElementById('periodFromInput').value || formatLocalIsoDate(new Date(now.getFullYear(), now.getMonth(), 1));
+        ui.customTo = document.getElementById('periodToInput').value || getTodayIso();
+        ui.periodMode = 'custom';
+        document.getElementById('periodModal').classList.remove('open');
+        renderHistory();
+      };
+
+      // Advanced Filters modal
+      document.getElementById('openFiltersBtn').onclick = () => {
+        document.getElementById('historyDropdown').classList.remove('open');
+        const accSel = document.getElementById('filterAccountSelect');
+        accSel.innerHTML = `<option value="all">${escapeHtml(t('allAccounts'))}</option>` +
+          db.accounts.map((a) => `<option value="${a.id}">${escapeHtml(a.name)} (${a.currency})</option>`).join('');
+        accSel.value = ui.filters.accountId;
+
+        const catSel = document.getElementById('filterParentCatSelect');
+        const roots = db.categories.filter((c) => !c.parentId);
+        catSel.innerHTML = `<option value="all">${escapeHtml(t('allCategories'))}</option>` +
+          roots.map((c) => `<option value="${c.id}">${escapeHtml(c.name)}</option>`).join('');
+        catSel.value = ui.filters.parentCatId;
+
+        document.getElementById('filterOriginSelect').value = ui.filters.origin;
+        document.getElementById('filterTypeSelect').value = ui.filters.type;
+        document.getElementById('filterStatusSelect').value = ui.filters.status;
+        document.getElementById('filtersModal').classList.add('open');
+      };
+      document.getElementById('closeFiltersModalBtn').onclick = () => document.getElementById('filtersModal').classList.remove('open');
+      document.getElementById('resetFiltersBtn').onclick = () => {
+        ui.filters = { accountId: 'all', origin: 'all', type: 'all', parentCatId: 'all', status: 'all' };
+        document.getElementById('filtersModal').classList.remove('open');
+        renderHistory();
+      };
+      document.getElementById('applyFiltersBtn').onclick = () => {
+        ui.filters.accountId = document.getElementById('filterAccountSelect').value;
+        ui.filters.origin = document.getElementById('filterOriginSelect').value;
+        ui.filters.type = document.getElementById('filterTypeSelect').value;
+        ui.filters.parentCatId = document.getElementById('filterParentCatSelect').value;
+        ui.filters.status = document.getElementById('filterStatusSelect').value;
+        document.getElementById('filtersModal').classList.remove('open');
+        renderHistory();
+      };
+
+      // Edit Transaction modal
+      function populateEditCategories(type, selectedId) {
+        const sel = document.getElementById('editTxCategory');
+        const roots = db.categories.filter((c) => c.kind === type && !c.parentId);
+        let html = `<option value="">${escapeHtml(t('noCategory'))}</option>`;
+        for (const r of roots) {
+          html += `<option value="${r.id}">${escapeHtml(r.name)}</option>`;
+          const kids = db.categories.filter((c) => c.parentId === r.id);
+          for (const k of kids) {
+            html += `<option value="${k.id}">&nbsp;&nbsp;↳ ${escapeHtml(k.name)}</option>`;
+          }
+        }
+        sel.innerHTML = html;
+        sel.value = selectedId || '';
+      }
+
+      function openEditTxModal(txId) {
+        const tx = db.transactions.find((t) => t.id === txId);
+        if (!tx) return;
+        ui.editingTxId = txId;
+        document.getElementById('editTxType').value = tx.type;
+        const accSel = document.getElementById('editTxAccount');
+        accSel.innerHTML = db.accounts.map((a) => `<option value="${a.id}">${escapeHtml(a.name)} (${a.currency})</option>`).join('');
+        accSel.value = tx.accountId;
+        document.getElementById('editTxAmount').value = (tx.amountMinor / 100).toFixed(2);
+        document.getElementById('editTxStatus').value = tx.status;
+        populateEditCategories(tx.type, tx.categoryId);
+        document.getElementById('editTxDate').value = tx.date;
+        document.getElementById('editTxTime').value = tx.time || '12:00';
+        document.getElementById('editTxNote').value = tx.note || '';
+        syncEditDateModalSteppers(false);
+        document.getElementById('editTxModal').classList.add('open');
+      }
+
+      document.getElementById('editTxType').onchange = (e) => populateEditCategories(e.target.value, '');
+      document.getElementById('closeEditTxBtn').onclick = () => document.getElementById('editTxModal').classList.remove('open');
+      document.getElementById('editDateMinusBtn').onclick = () => {
+        const inp = document.getElementById('editTxDate');
+        inp.value = shiftDateByDays(inp.value, -1);
+        syncEditDateModalSteppers(false);
+      };
+      document.getElementById('editDatePlusBtn').onclick = () => {
+        const dInp = document.getElementById('editTxDate');
+        const tInp = document.getElementById('editTxTime');
+        const candidateDate = shiftDateByDays(dInp.value, 1);
+        if (parseLocalDateTime(candidateDate, tInp.value).getTime() <= getNowFloored().getTime()) {
+          dInp.value = candidateDate;
+        }
+        syncEditDateModalSteppers(false);
+      };
+      document.getElementById('editTimeMinusBtn').onclick = () => {
+        const dInp = document.getElementById('editTxDate');
+        const tInp = document.getElementById('editTxTime');
+        const next = shiftDateTimeByHours(dInp.value, tInp.value, -1);
+        dInp.value = next.date;
+        tInp.value = next.time;
+        syncEditDateModalSteppers(false);
+      };
+      document.getElementById('editTimePlusBtn').onclick = () => {
+        const dInp = document.getElementById('editTxDate');
+        const tInp = document.getElementById('editTxTime');
+        const next = shiftDateTimeByHours(dInp.value, tInp.value, 1);
+        if (parseLocalDateTime(next.date, next.time).getTime() <= getNowFloored().getTime()) {
+          dInp.value = next.date;
+          tInp.value = next.time;
+        }
+        syncEditDateModalSteppers(false);
+      };
+      document.getElementById('editTxDate').addEventListener('input', () => syncEditDateModalSteppers(true));
+      document.getElementById('editTxDate').addEventListener('change', () => syncEditDateModalSteppers(true));
+      document.getElementById('editTxTime').addEventListener('input', () => syncEditDateModalSteppers(true));
+      document.getElementById('editTxTime').addEventListener('change', () => syncEditDateModalSteppers(true));
+
+      document.getElementById('saveEditTxBtn').onclick = () => {
+        const tx = db.transactions.find((t) => t.id === ui.editingTxId);
+        if (!tx) return;
+        const amt = parseFloat(document.getElementById('editTxAmount').value);
+        if (!Number.isFinite(amt) || amt <= 0) return;
+        const clamped = clampToNow(
+          document.getElementById('editTxDate').value || tx.date,
+          document.getElementById('editTxTime').value || tx.time || '00:00'
+        );
+        tx.type = document.getElementById('editTxType').value;
+        tx.accountId = document.getElementById('editTxAccount').value;
+        tx.amountMinor = Math.round(amt * 100);
+        tx.status = document.getElementById('editTxStatus').value;
+        tx.categoryId = document.getElementById('editTxCategory').value || null;
+        tx.date = clamped.date;
+        tx.time = clamped.time;
+        tx.note = document.getElementById('editTxNote').value.trim();
+        saveDB();
+        document.getElementById('editTxModal').classList.remove('open');
+        renderHistory();
+        renderAllMain();
+        showToast(t('toastTxUpdated'));
+      };
+      document.getElementById('deleteTxBtn').onclick = () => {
+        db.transactions = db.transactions.filter((t) => t.id !== ui.editingTxId);
+        saveDB();
+        document.getElementById('editTxModal').classList.remove('open');
+        renderHistory();
+        renderAllMain();
+        showToast(t('toastTxDeleted'));
+      };
+
+      // ======================================================================
+      // SETTINGS, CATEGORIES CRUD & ACCOUNTS CRUD
+      // ======================================================================
+      document.getElementById('openSettingsBtn').onclick = () => document.getElementById('settingsScreen').classList.add('open');
+      document.getElementById('closeSettingsBtn').onclick = () => document.getElementById('settingsScreen').classList.remove('open');
+
+      document.getElementById('themeSegmented').addEventListener('click', (e) => {
+        const btn = e.target.closest('.seg-btn');
+        if (!btn) return;
+        db.theme = btn.dataset.themeVal;
+        saveDB();
+        applyTheme();
+      });
+
+      document.getElementById('openLanguageBtn').onclick = () => {
+        renderLanguageMenu();
+        document.getElementById('languageScreen').classList.add('open');
+      };
+      document.getElementById('closeLanguageBtn').onclick = () => {
+        document.getElementById('languageScreen').classList.remove('open');
+      };
+      document.getElementById('langOptionsList').addEventListener('click', (e) => {
+        const row = e.target.closest('[data-lang-code]');
+        if (!row) return;
+        const code = row.dataset.langCode;
+        if (code !== 'en' && code !== 'ru') return;
+        if (db.language === code) return;
+        db.language = code;
+        saveDB();
+        applyLanguage();
+        renderAllMain();
+        renderHistory();
+        renderCategoriesManage();
+        renderAccountsManage();
+      });
+
+      // Categories CRUD (strictly 2 levels)
+      function renderCategoriesManage() {
+        const listEl = document.getElementById('catTreeList');
+        const roots = db.categories.filter((c) => c.kind === ui.catManageKind && !c.parentId);
+        listEl.innerHTML = roots.map((r) => {
+          const kids = db.categories.filter((c) => c.parentId === r.id);
+          return `
+            <div class="cat-tree-card">
+              <div class="cat-tree-head">
+                <span class="cat-tree-name">${escapeHtml(r.name)}</span>
+                <div class="cat-tree-actions">
+                  <button class="mini-btn" data-action="add_sub" data-id="${r.id}" type="button">${escapeHtml(t('addSubBtn'))}</button>
+                  <button class="mini-btn" data-action="rename" data-id="${r.id}" type="button">${escapeHtml(t('editShortBtn'))}</button>
+                  <button class="mini-btn danger" data-action="delete" data-id="${r.id}" type="button">×</button>
+                </div>
+              </div>
+              ${kids.length > 0 ? `
+                <div class="subcat-list">
+                  ${kids.map((k) => `
+                    <div class="subcat-row">
+                      <span>${escapeHtml(k.name)}</span>
+                      <div class="cat-tree-actions">
+                        <button class="mini-btn" data-action="rename" data-id="${k.id}" type="button">${escapeHtml(t('editShortBtn'))}</button>
+                        <button class="mini-btn danger" data-action="delete" data-id="${k.id}" type="button">×</button>
+                      </div>
+                    </div>
+                  `).join('')}
+                </div>
+              ` : ''}
+            </div>
+          `;
+        }).join('');
+      }
+
+      document.getElementById('openCategoriesBtn').onclick = () => {
+        renderCategoriesManage();
+        document.getElementById('categoriesScreen').classList.add('open');
+      };
+      document.getElementById('closeCategoriesBtn').onclick = () => {
+        document.getElementById('categoriesScreen').classList.remove('open');
+        renderCategoryStrips();
+      };
+
+      document.getElementById('catKindTabs').addEventListener('click', (e) => {
+        const btn = e.target.closest('.seg-btn');
+        if (!btn) return;
+        ui.catManageKind = btn.dataset.kind;
+        document.querySelectorAll('#catKindTabs .seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
+        renderCategoriesManage();
+      });
+
+      document.getElementById('addRootCatBtn').onclick = () => {
+        const inp = document.getElementById('newRootCatInput');
+        const name = inp.value.trim();
+        if (!name) return;
+        db.categories.push({ id: 'cat-' + Date.now(), parentId: null, name, kind: ui.catManageKind });
+        saveDB();
+        inp.value = '';
+        renderCategoriesManage();
+        renderCategoryStrips();
+      };
+
+      document.getElementById('catTreeList').addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-action]');
+        if (!btn) return;
+        const { action, id } = btn.dataset;
+        const cat = db.categories.find((c) => c.id === id);
+        if (!cat) return;
+
+        if (action === 'delete') {
+          const toRemove = new Set([id]);
+          db.categories.filter((c) => c.parentId === id).forEach((c) => toRemove.add(c.id));
+          db.categories = db.categories.filter((c) => !toRemove.has(c.id));
+          saveDB();
+          renderCategoriesManage();
+          renderCategoryStrips();
+          showToast(t('toastCatDeleted'));
+        } else if (action === 'rename') {
+          ui.catPromptMode = 'rename';
+          ui.catPromptTargetId = id;
+          document.getElementById('catPromptTitle').textContent = t('renameCategory');
+          document.getElementById('catPromptInput').value = cat.name;
+          document.getElementById('catPromptModal').classList.add('open');
+          document.getElementById('catPromptInput').focus();
+        } else if (action === 'add_sub') {
+          ui.catPromptMode = 'add_sub';
+          ui.catPromptTargetId = id;
+          document.getElementById('catPromptTitle').textContent = t('subcatIn', { name: cat.name });
+          document.getElementById('catPromptInput').value = '';
+          document.getElementById('catPromptModal').classList.add('open');
+          document.getElementById('catPromptInput').focus();
+        }
+      });
+
+      document.getElementById('closeCatPromptBtn').onclick = () => document.getElementById('catPromptModal').classList.remove('open');
+      document.getElementById('saveCatPromptBtn').onclick = () => {
+        const val = document.getElementById('catPromptInput').value.trim();
+        if (!val) return;
+        if (ui.catPromptMode === 'rename') {
+          const cat = db.categories.find((c) => c.id === ui.catPromptTargetId);
+          if (cat) cat.name = val;
+        } else if (ui.catPromptMode === 'add_sub') {
+          const parent = db.categories.find((c) => c.id === ui.catPromptTargetId);
+          if (parent && !parent.parentId) {
+            db.categories.push({ id: 'cat-' + Date.now(), parentId: parent.id, name: val, kind: parent.kind });
+          }
+        }
+        saveDB();
+        document.getElementById('catPromptModal').classList.remove('open');
+        renderCategoriesManage();
+        renderCategoryStrips();
+      };
+
+      // Accounts screen
+      function renderAccountsManage() {
+        const listEl = document.getElementById('accountsManageList');
+        listEl.innerHTML = db.accounts.map((acc) => `
+          <div class="cat-tree-card">
+            <div class="cat-tree-head">
+              <div class="account-meta">
+                <span class="cat-tree-name">${escapeHtml(acc.name)}</span>
+                <span class="currency-badge">${escapeHtml(acc.currency)}</span>
+              </div>
+              <span class="tabular" style="font-weight: 700;">${formatMoney(calcAccountBalanceMinor(acc), acc.currency)}</span>
+            </div>
+          </div>
+        `).join('');
+      }
+
+      document.getElementById('openAccountsBtn').onclick = () => {
+        renderAccountsManage();
+        document.getElementById('accountsScreen').classList.add('open');
+      };
+      document.getElementById('closeAccountsBtn').onclick = () => {
+        document.getElementById('accountsScreen').classList.remove('open');
+        renderAccountZone();
+      };
+      document.getElementById('addAccountBtn').onclick = () => {
+        const name = document.getElementById('newAccName').value.trim();
+        const cur = document.getElementById('newAccCurrency').value.trim().toUpperCase().slice(0, 3) || 'RUB';
+        const openVal = parseFloat(document.getElementById('newAccOpening').value) || 0;
+        if (!name) return;
+        db.accounts.push({
+          id: 'acc-' + Date.now(),
+          name,
+          currency: cur,
+          openingBalanceMinor: Math.round(openVal * 100),
+        });
+        saveDB();
+        document.getElementById('newAccName').value = '';
+        document.getElementById('newAccOpening').value = '0';
+        renderAccountsManage();
+        renderAccountZone();
+        showToast(t('toastAccAdded', { name }));
+      };
+
+      // Export runecash_snapshot.json (v1)
+      document.getElementById('exportSnapshotBtn').onclick = () => {
+        const nowIso = new Date().toISOString();
+        const snapshot = {
+          schema_version: 1,
+          exported_at: nowIso,
+          source: 'runecash_prototype',
+          accounts: db.accounts.map((a) => ({
+            id: a.id,
+            name: a.name,
+            currency: a.currency,
+            opening_balance_minor: a.openingBalanceMinor,
+            opening_balance_at: '2026-12-01T00:00:00.000Z',
+            archived_at: null,
+            updated_at: nowIso,
+            deleted_at: null,
+          })),
+          categories: db.categories.map((c) => ({
+            id: c.id,
+            parent_id: c.parentId,
+            name: c.name,
+            kind: c.kind,
+            color: null,
+            icon: null,
+            updated_at: nowIso,
+            deleted_at: null,
+          })),
+          transactions: db.transactions.map((t) => ({
+            id: t.id,
+            account_id: t.accountId,
+            category_id: t.categoryId,
+            type: t.type,
+            amount_minor: t.amountMinor,
+            occurred_at: `${t.date}T${t.time || '00:00'}:00.000Z`,
+            note: t.note || null,
+            tags: [],
+            transfer_group_id: null,
+            status: t.status,
+            origin: t.origin,
+            updated_at: nowIso,
+            deleted_at: null,
+          })),
+        };
+        const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'runecash_snapshot.json';
+        a.click();
+        URL.revokeObjectURL(url);
+        showToast(t('toastSnapshotDownloaded'));
+      };
+
+      // Reset demo data
+      document.getElementById('resetDemoBtn').onclick = () => {
+        db = getInitialSeed();
+        saveDB();
+        ui.accountIndex = 0;
+        ui.expr = '';
+        ui.selectedParentId = null;
+        ui.selectedChildId = null;
+        ui.note = '';
+        applyTheme();
+        applyLanguage();
+        renderAllMain();
+        showToast(t('toastDemoRestored'));
+      };
+
+      // Close modals when clicking backdrop
+      document.querySelectorAll('.modal-backdrop').forEach((bd) => {
+        bd.addEventListener('click', (e) => {
+          if (e.target === bd) bd.classList.remove('open');
+        });
+      });
+
+      // Boot
+      applyTheme();
+      applyLanguage();
+      renderAllMain();
+    })();
+  </script>
+</body>
+</html>
