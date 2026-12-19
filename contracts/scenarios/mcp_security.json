@@ -1,0 +1,151 @@
+{
+  "contract": "mcp-security",
+  "version": 1,
+  "description": "Executable reference scenarios for token->origin binding, origin spoofing rejection, read_only tool omission, confirmed default vs explicit draft, and idempotency replay",
+  "token_registry_fixtures": [
+    {
+      "token_alias": "hermes_rw",
+      "origin": "agent:hermes",
+      "permissions": "read_write",
+      "scope": "agent"
+    },
+    {
+      "token_alias": "analyst_ro",
+      "origin": "agent:analyst",
+      "permissions": "read_only",
+      "scope": "agent"
+    },
+    {
+      "token_alias": "mobile_sync",
+      "origin": "mobile",
+      "permissions": "read_write",
+      "scope": "sync"
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "mcp_startup_fail_fast_invalid_origin",
+      "description": "runecash_mcp refuses to start if RUNECASH_MCP_ORIGIN is missing, malformed, or disagrees with token registry",
+      "cases": [
+        { "env_origin": "", "expected_exit_nonzero": true },
+        { "env_origin": "mobile", "expected_exit_nonzero": true },
+        { "env_origin": "agent:Hermes", "expected_exit_nonzero": true },
+        { "env_origin": "agent:other", "token_alias": "hermes_rw", "expected_exit_nonzero": true },
+        { "env_origin": "agent:hermes", "token_alias": "hermes_rw", "expected_exit_nonzero": false }
+      ]
+    },
+    {
+      "id": "mcp_write_tool_schemas_omit_origin_parameter",
+      "description": "Write tools never accept origin as an input parameter so LLM cannot spoof or omit it",
+      "write_tools": [
+        "add_transaction",
+        "add_transfer",
+        "update_transaction",
+        "delete_transaction"
+      ],
+      "forbidden_parameters": ["origin", "actor"]
+    },
+    {
+      "id": "read_only_mcp_omits_write_tools",
+      "description": "A read_only MCP instance exposes only read tools in tools/list and API rejects direct writes with 403",
+      "token_alias": "analyst_ro",
+      "expected_registered_tools": [
+        "get_accounts",
+        "list_categories",
+        "list_transactions",
+        "get_summary"
+      ],
+      "expected_omitted_tools": [
+        "add_transaction",
+        "add_transfer",
+        "update_transaction",
+        "delete_transaction"
+      ],
+      "direct_api_write_expected_http": 403,
+      "direct_api_write_expected_error_code": "insufficient_permissions"
+    },
+    {
+      "id": "api_rejects_origin_spoofing",
+      "description": "API derives origin strictly from token and rejects any request body attempting to set a different origin",
+      "token_alias": "hermes_rw",
+      "request_payload": {
+        "id": "019b3500-0000-7000-8000-000000003001",
+        "account_id": "019b3500-0000-7000-8000-000000000001",
+        "category_id": "019b3500-0000-7000-8000-000000000102",
+        "type": "expense",
+        "amount_minor": 15000,
+        "occurred_at": "2026-12-19T12:00:00.000Z",
+        "note": "Spoof attempt",
+        "tags": [],
+        "origin": "mobile"
+      },
+      "expected_http_status": 403,
+      "expected_error_code": "origin_mismatch"
+    },
+    {
+      "id": "agent_write_confirmed_default_and_explicit_draft",
+      "description": "add_transaction defaults to confirmed; draft is stored only when status='draft' is passed explicitly",
+      "token_alias": "hermes_rw",
+      "default_write": {
+        "idempotency_key": "019b3500-0000-7000-8000-000000003101",
+        "account_id": "019b3500-0000-7000-8000-000000000001",
+        "category_id": "019b3500-0000-7000-8000-000000000102",
+        "type": "expense",
+        "amount_minor": 30000,
+        "occurred_at": "2026-12-19T12:05:00.000Z",
+        "note": "Default confirmed write",
+        "expected_status": "confirmed",
+        "expected_origin": "agent:hermes",
+        "expected_audit_actor": "agent:hermes"
+      },
+      "explicit_draft_write": {
+        "idempotency_key": "019b3500-0000-7000-8000-000000003102",
+        "account_id": "019b3500-0000-7000-8000-000000000001",
+        "category_id": null,
+        "type": "expense",
+        "amount_minor": 45000,
+        "occurred_at": "2026-12-19T12:06:00.000Z",
+        "note": "User asked to save as draft",
+        "status": "draft",
+        "expected_status": "draft",
+        "expected_origin": "agent:hermes",
+        "expected_audit_actor": "agent:hermes"
+      }
+    },
+    {
+      "id": "idempotency_key_replay_and_conflict",
+      "description": "Replaying add_transaction with the same idempotency_key and identical payload returns the single existing transaction; replaying with a different amount returns 409 idempotency_conflict",
+      "token_alias": "hermes_rw",
+      "idempotency_key": "019b3500-0000-7000-8000-000000003201",
+      "first_call": {
+        "account_id": "019b3500-0000-7000-8000-000000000001",
+        "category_id": "019b3500-0000-7000-8000-000000000102",
+        "type": "expense",
+        "amount_minor": 20000,
+        "occurred_at": "2026-12-19T12:10:00.000Z",
+        "note": "Taxi",
+        "expected_http_status": 201
+      },
+      "identical_replay": {
+        "account_id": "019b3500-0000-7000-8000-000000000001",
+        "category_id": "019b3500-0000-7000-8000-000000000102",
+        "type": "expense",
+        "amount_minor": 20000,
+        "occurred_at": "2026-12-19T12:10:00.000Z",
+        "note": "Taxi",
+        "expected_http_status": 200,
+        "expected_total_rows": 1
+      },
+      "conflicting_replay": {
+        "account_id": "019b3500-0000-7000-8000-000000000001",
+        "category_id": "019b3500-0000-7000-8000-000000000102",
+        "type": "expense",
+        "amount_minor": 99999,
+        "occurred_at": "2026-12-19T12:10:00.000Z",
+        "note": "Tampered amount",
+        "expected_http_status": 409,
+        "expected_error_code": "idempotency_conflict"
+      }
+    }
+  ]
+}

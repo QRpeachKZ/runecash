@@ -17,6 +17,8 @@
 | D-009 | Единые деньги — целые минорные единицы, `amount_minor > 0`; UUIDv7; UTC RFC 3339 (мс); мягкое удаление | accepted | 2026-12-19 | Детерминированная арифметика и бесконфликтная офлайн-генерация id; tombstone в синхронизации. |
 | D-010 | Единственная точка записи на сервере — `runecash_api`; детерминированная математика в SQL | accepted | 2026-12-19 | Агенты не ходят в PostgreSQL напрямую; LWW с сохранением вытесненных версий в `audit_log`. |
 | D-011 | Секреты в `.env`/секретах VPS вне Git; деплой, продовые миграции и принятие замечаний ревью — за человеком | accepted | 2026-12-19 | Граница ответственности человека зафиксирована в `AGENTS.md` § 6. |
+| D-012 | Зафиксирован commit `anomalyco/rune` (`dev`, rev `332c602041950a25f07c39650d1b9b00ed706c55`, Rust `1.99.1`) и сборка Android APK без Gradle (`aarch64-linux-android` / `arm64-v8a`) | accepted | 2026-12-19 | Прямой пайплайн `cargo build --target aarch64-linux-android` + `aapt2` + `kotlinc 2.2.21` (совместимость метаданных с `d8` Build-Tools 36.1.0) + `d8` + `llvm-strip --strip-debug` + `zipalign -P 16` + `apksigner` (NDK `30.0.16248370`). Headless-рендер на Linux VM подтверждён через Mesa Vulkan `llvmpipe`. |
+| D-013 | Инструменты миграций БД (закрывает OQ-1): PostgreSQL — **Alembic** с автопрогоном при старте `runecash_api`; SQLite — **встроенные пронумерованные SQL-миграции** с учётом через `PRAGMA user_version` в `runecash-store` | accepted | 2026-12-19 | Исключает внешние рантайм-зависимости на телефоне (особенно на Android), детерминированно применяет схему на VPS при старте API (`DESIGN.md` § 8). |
 
 ## Процессные решения
 
@@ -35,16 +37,18 @@
 | P-011 | Model Routing по ролям зафиксирован по итогам QA-сессии 2026-12-19: общая матрица моделей/effort + два подхода (ADE с несколькими harness и Factory Droid с Workstreams/Missions/BYOK) | accepted | 2026-12-19 | Матрица и детали — в `AGENTS.md` § Model Routing. Координатор/архитектура — Gemini 4 Neon `High` (в Factory тоже Neon); билдеры в Factory — DeepSeek-v4.1-Flash (OpenCode Go, BYOK), `High`/`Max`; в ADE Трек A — локальный Devin SWE-2.1 на чётких этапах/`Astra 6.3 medium` на длинных, Трек B — `Astra 6.3 medium`/локальный Devin; независимое код-ревью — консилиум `Neon High` + `Astra 6.3 medium` (Critical/High устраняются обязательно); визуальное ревью — `Astra 6.3 medium` (точечно `high`), fallback `Neon High`; рутина — `DeepSeek-v4.1-Flash High/Max`, локальный `Devin SWE-2 Flash` для мелких чётких задач. |
 | P-012 | Devin SWE-2.1 / SWE-2 Flash используются только локально (не рассчитываем на бесплатные SWE из CLI в Devin Cloud); окно ~262k, только чётко поставленные ограниченные задачи, не длинные автономные прогоны | accepted | 2026-12-19 | Владелец (QA-сессия 2026-12-19). Длинные задачи дробятся на этапы или отдаются Astra/DeepSeek с нужным effort. |
 | P-013 | Симлинки harness на `.agents/skills` (например, `.claude/skills -> ../.agents/skills`) не создаются | accepted | 2026-12-19 | Владелец (QA-сессия 2026-12-19). Точка входа — `AGENTS.md`, навыки читаются по `.agents/skills/<name>/SKILL.md`; это переносимо между оболочками. |
+| P-014 | Временные unit-тесты допускаются в ходе разработки фичи; после код-ревью и зелёного E2E прогона временные/избыточные unit-тесты удаляются, остаются долговечные контрактные и токен-эффективные E2E-наборы | accepted | 2026-12-19 | Указание владельца (M0). Компактный вывод (`PASS/FAIL <scenario> <ms>ms` через `scripts/e2e_summary.py`), полные логи/PNG/деревья элементов пишутся в `/tmp/runecash-e2e/`, при падении печатается только краткий фрагмент. |
+| P-015 | Эталонные сценарии контрактов хранятся как исполняемые JSON fixtures в `contracts/scenarios/` (закрывает OQ-2) | accepted | 2026-12-19 | `domain_invariants.json`, `snapshot_v1.json`, `sync_protocol.json`, `mcp_security.json`; проверяются `just contracts-test` и переиспользуются Rust- и Python-сьютами. |
+| P-016 | Корневой `justfile` фиксирует единый набор рецептов (закрывает OQ-3): `gate`, `contracts-test`, `mobile-gate`, `mobile-e2e`, `mobile-visual`, `android-apk`, `server-gate`, `server-e2e`, `server-smoke`, `sync-e2e`, `migration-e2e` | accepted | 2026-12-19 | `just gate` — единая точка входа; `mobile-visual`, `android-apk` и `server-smoke` вынесены за пределы `gate` намеренно. |
 
-## Решения QA-сессии (2026-12-19)
+## Решения M0 и QA-сессии (2026-12-19)
 
-- **OQ-4 (Model Routing) — закрыт.** Матрица ролей и два рабочих подхода (ADE и Factory Droid) зафиксированы в `AGENTS.md` § `Model Routing` и P-011/P-012.
-- **OQ-5 (симлинки) — закрыт.** Симлинки не создаются (P-013).
+- **OQ-1 (инструмент миграций) — закрыт (D-013).** PostgreSQL: Alembic с автопрогоном при старте `runecash_api`; SQLite: встроенные пронумерованные SQL-миграции через `PRAGMA user_version` в `runecash-store`.
+- **OQ-2 (формат эталонных сценариев) — закрыт (P-015).** Исполняемые JSON fixtures в `contracts/scenarios/` + валидатор `scripts/validate_contracts.py` (`just contracts-test`).
+- **OQ-3 (набор рецептов `justfile`) — закрыт (P-016).** Корневой `justfile` создан и проверен на M0.
+- **OQ-4 (Model Routing) — закрыт (P-011/P-012).** Матрица ролей и два рабочих подхода (ADE и Factory Droid) зафиксированы в `AGENTS.md` § `Model Routing`.
+- **OQ-5 (симлинки) — закрыт (P-013).** Симлинки не создаются.
 
-## Открытые вопросы (заготовка)
+## Открытые вопросы
 
-| ID | Вопрос | Варианты | Рекомендация | Кто решает | Триггер пересмотра |
-|---|---|---|---|---|---|
-| OQ-1 | Инструмент миграций PostgreSQL (server) и SQLite (mobile) | A) Alembic + sqlx/refinery; B) raw SQL + собственный runner; C) иное | Обсудить на M0; учесть автопрогон миграций при старте API из `DESIGN.md` § 8 | Владелец + координатор | M0, до первой миграции |
-| OQ-2 | Формат эталонных сценариев синхронизации в `contracts/` | JSON fixtures + markdown-спека; таблицы в markdown + генератор | JSON fixtures, исполняемые обоими треками в тестах | Владелец + координатор | M0, при заморозке `contracts/sync-protocol.md` |
-| OQ-3 | Набор рецептов `justfile` | Один `gate` + подкоманды `mobile-gate`/`server-gate`; только `gate` | `gate` + подкоманды для точечных прогонов + `mobile-visual`, `server-smoke` вне gate | Координатор | M0 |
+Открытых блокирующих вопросов M0 нет. Новые вопросы, возникающие на M1–M3, добавляются в эту секцию со статусом `open`.

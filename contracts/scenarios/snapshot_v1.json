@@ -1,0 +1,295 @@
+{
+  "contract": "snapshot-v1",
+  "version": 1,
+  "description": "Executable reference fixtures for runecash_snapshot.json v1 round-trip and strict rejection cases",
+  "valid_roundtrip": {
+    "snapshot": {
+      "schema_version": 1,
+      "exported_at": "2026-12-19T12:00:00.000Z",
+      "source": "mk_to_runecash",
+      "accounts": [
+        {
+          "id": "019b3500-0000-7000-8000-000000001001",
+          "name": "Cards RUB",
+          "currency": "RUB",
+          "opening_balance_minor": 500000,
+          "opening_balance_at": "2026-01-01T00:00:00.000Z",
+          "archived_at": null,
+          "updated_at": "2026-12-19T11:00:00.000Z",
+          "deleted_at": null
+        },
+        {
+          "id": "019b3500-0000-7000-8000-000000001002",
+          "name": "Cash USD",
+          "currency": "USD",
+          "opening_balance_minor": 20000,
+          "opening_balance_at": "2026-01-01T00:00:00.000Z",
+          "archived_at": null,
+          "updated_at": "2026-12-19T11:00:00.000Z",
+          "deleted_at": null
+        }
+      ],
+      "categories": [
+        {
+          "id": "019b3500-0000-7000-8000-000000001101",
+          "parent_id": null,
+          "name": "Food",
+          "kind": "expense",
+          "color": "#e07a5f",
+          "icon": "utensils",
+          "updated_at": "2026-12-19T11:00:00.000Z",
+          "deleted_at": null
+        },
+        {
+          "id": "019b3500-0000-7000-8000-000000001102",
+          "parent_id": null,
+          "name": "Salary",
+          "kind": "income",
+          "color": "#2a9d8f",
+          "icon": "briefcase",
+          "updated_at": "2026-12-19T11:00:00.000Z",
+          "deleted_at": null
+        },
+        {
+          "id": "019b3500-0000-7000-8000-000000001103",
+          "parent_id": "019b3500-0000-7000-8000-000000001101",
+          "name": "Coffee",
+          "kind": "expense",
+          "color": null,
+          "icon": "coffee",
+          "updated_at": "2026-12-19T11:00:00.000Z",
+          "deleted_at": null
+        }
+      ],
+      "transactions": [
+        {
+          "id": "019b3500-0000-7000-8000-000000001201",
+          "account_id": "019b3500-0000-7000-8000-000000001001",
+          "category_id": "019b3500-0000-7000-8000-000000001102",
+          "type": "income",
+          "amount_minor": 1000000,
+          "occurred_at": "2026-12-05T08:00:00.000Z",
+          "note": "Monthly salary",
+          "tags": ["payroll"],
+          "transfer_group_id": null,
+          "status": "confirmed",
+          "origin": "migration",
+          "updated_at": "2026-12-19T11:00:00.000Z",
+          "deleted_at": null
+        },
+        {
+          "id": "019b3500-0000-7000-8000-000000001202",
+          "account_id": "019b3500-0000-7000-8000-000000001001",
+          "category_id": "019b3500-0000-7000-8000-000000001103",
+          "type": "expense",
+          "amount_minor": 35000,
+          "occurred_at": "2026-12-06T09:15:00.000Z",
+          "note": "Flat white ☕",
+          "tags": ["cafe", "morning"],
+          "transfer_group_id": null,
+          "status": "confirmed",
+          "origin": "migration",
+          "updated_at": "2026-12-19T11:00:00.000Z",
+          "deleted_at": null
+        },
+        {
+          "id": "019b3500-0000-7000-8000-000000001203",
+          "account_id": "019b3500-0000-7000-8000-000000001001",
+          "category_id": null,
+          "type": "transfer_out",
+          "amount_minor": 190000,
+          "occurred_at": "2026-12-07T14:00:00.000Z",
+          "note": "Exchange to USD",
+          "tags": ["fx"],
+          "transfer_group_id": "019b3500-0000-7000-8000-000000001900",
+          "status": "confirmed",
+          "origin": "migration",
+          "updated_at": "2026-12-19T11:00:00.000Z",
+          "deleted_at": null
+        },
+        {
+          "id": "019b3500-0000-7000-8000-000000001204",
+          "account_id": "019b3500-0000-7000-8000-000000001002",
+          "category_id": null,
+          "type": "transfer_in",
+          "amount_minor": 2000,
+          "occurred_at": "2026-12-07T14:00:00.000Z",
+          "note": "Exchange to USD",
+          "tags": ["fx"],
+          "transfer_group_id": "019b3500-0000-7000-8000-000000001900",
+          "status": "confirmed",
+          "origin": "migration",
+          "updated_at": "2026-12-19T11:00:00.000Z",
+          "deleted_at": null
+        }
+      ]
+    },
+    "expected_balances_after_import": {
+      "019b3500-0000-7000-8000-000000001001": {
+        "currency": "RUB",
+        "confirmed_balance_minor": 1275000
+      },
+      "019b3500-0000-7000-8000-000000001002": {
+        "currency": "USD",
+        "confirmed_balance_minor": 22000
+      }
+    },
+    "reimport_idempotency": {
+      "expected_applied": 0,
+      "expected_noop": 9
+    }
+  },
+  "invalid_snapshots": [
+    {
+      "case": "unsupported_schema_version",
+      "expected_error_code": "unsupported_schema_version",
+      "snapshot": {
+        "schema_version": 2,
+        "exported_at": "2026-12-19T12:00:00.000Z",
+        "accounts": [],
+        "categories": [],
+        "transactions": []
+      }
+    },
+    {
+      "case": "dangling_account_reference",
+      "expected_error_code": "foreign_key_missing",
+      "snapshot": {
+        "schema_version": 1,
+        "exported_at": "2026-12-19T12:00:00.000Z",
+        "accounts": [],
+        "categories": [],
+        "transactions": [
+          {
+            "id": "019b3500-0000-7000-8000-000000001901",
+            "account_id": "019b3500-0000-7000-8000-000000009999",
+            "category_id": null,
+            "type": "expense",
+            "amount_minor": 1000,
+            "occurred_at": "2026-12-19T10:00:00.000Z",
+            "note": null,
+            "tags": [],
+            "transfer_group_id": null,
+            "status": "confirmed",
+            "origin": "migration",
+            "updated_at": "2026-12-19T10:00:00.000Z",
+            "deleted_at": null
+          }
+        ]
+      }
+    },
+    {
+      "case": "three_level_category_in_snapshot",
+      "expected_error_code": "category_depth_exceeded",
+      "snapshot": {
+        "schema_version": 1,
+        "exported_at": "2026-12-19T12:00:00.000Z",
+        "accounts": [],
+        "categories": [
+          {
+            "id": "019b3500-0000-7000-8000-000000001801",
+            "parent_id": null,
+            "name": "L1",
+            "kind": "expense",
+            "color": null,
+            "icon": null,
+            "updated_at": "2026-12-19T10:00:00.000Z",
+            "deleted_at": null
+          },
+          {
+            "id": "019b3500-0000-7000-8000-000000001802",
+            "parent_id": "019b3500-0000-7000-8000-000000001801",
+            "name": "L2",
+            "kind": "expense",
+            "color": null,
+            "icon": null,
+            "updated_at": "2026-12-19T10:00:00.000Z",
+            "deleted_at": null
+          },
+          {
+            "id": "019b3500-0000-7000-8000-000000001803",
+            "parent_id": "019b3500-0000-7000-8000-000000001802",
+            "name": "L3 Forbidden",
+            "kind": "expense",
+            "color": null,
+            "icon": null,
+            "updated_at": "2026-12-19T10:00:00.000Z",
+            "deleted_at": null
+          }
+        ],
+        "transactions": []
+      }
+    },
+    {
+      "case": "duplicate_account_id_rejected",
+      "expected_error_code": "duplicate_entity_id",
+      "snapshot": {
+        "schema_version": 1,
+        "exported_at": "2026-12-19T12:00:00.000Z",
+        "accounts": [
+          {
+            "id": "019b3500-0000-7000-8000-000000001701",
+            "name": "First",
+            "currency": "RUB",
+            "opening_balance_minor": 0,
+            "opening_balance_at": "2026-12-01T00:00:00.000Z",
+            "archived_at": null,
+            "updated_at": "2026-12-19T10:00:00.000Z",
+            "deleted_at": null
+          },
+          {
+            "id": "019b3500-0000-7000-8000-000000001701",
+            "name": "Duplicate",
+            "currency": "RUB",
+            "opening_balance_minor": 0,
+            "opening_balance_at": "2026-12-01T00:00:00.000Z",
+            "archived_at": null,
+            "updated_at": "2026-12-19T10:00:00.000Z",
+            "deleted_at": null
+          }
+        ],
+        "categories": [],
+        "transactions": []
+      }
+    },
+    {
+      "case": "incomplete_migration_transfer_pair",
+      "expected_error_code": "invalid_transfer",
+      "snapshot": {
+        "schema_version": 1,
+        "exported_at": "2026-12-19T12:00:00.000Z",
+        "source": "mk_to_runecash",
+        "accounts": [
+          {
+            "id": "019b3500-0000-7000-8000-000000001601",
+            "name": "Cards RUB",
+            "currency": "RUB",
+            "opening_balance_minor": 0,
+            "opening_balance_at": "2026-12-01T00:00:00.000Z",
+            "archived_at": null,
+            "updated_at": "2026-12-19T10:00:00.000Z",
+            "deleted_at": null
+          }
+        ],
+        "categories": [],
+        "transactions": [
+          {
+            "id": "019b3500-0000-7000-8000-000000001602",
+            "account_id": "019b3500-0000-7000-8000-000000001601",
+            "category_id": null,
+            "type": "transfer_out",
+            "amount_minor": 50000,
+            "occurred_at": "2026-12-19T10:00:00.000Z",
+            "note": "Orphan leg",
+            "tags": [],
+            "transfer_group_id": "019b3500-0000-7000-8000-000000001699",
+            "status": "confirmed",
+            "origin": "migration",
+            "updated_at": "2026-12-19T10:00:00.000Z",
+            "deleted_at": null
+          }
+        ]
+      }
+    }
+  ]
+}

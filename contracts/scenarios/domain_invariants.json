@@ -1,0 +1,516 @@
+{
+  "contract": "domain-rules",
+  "version": 1,
+  "description": "Executable reference fixtures for RuneCash domain invariants (Rust & Python conformance suites)",
+  "accounts": {
+    "valid": [
+      {
+        "case": "rub_cards_account",
+        "entity": {
+          "id": "019b3500-0000-7000-8000-000000000001",
+          "name": "Cards RUB",
+          "currency": "RUB",
+          "opening_balance_minor": 1000000,
+          "opening_balance_at": "2026-12-01T00:00:00.000Z",
+          "archived_at": null,
+          "updated_at": "2026-12-19T08:00:00.000Z",
+          "deleted_at": null
+        }
+      },
+      {
+        "case": "usd_savings_account_negative_opening",
+        "entity": {
+          "id": "019b3500-0000-7000-8000-000000000002",
+          "name": "USD Reserve",
+          "currency": "USD",
+          "opening_balance_minor": -5000,
+          "opening_balance_at": "2026-12-01T00:00:00.000Z",
+          "archived_at": null,
+          "updated_at": "2026-12-19T08:00:00.000Z",
+          "deleted_at": null
+        }
+      }
+    ],
+    "invalid": [
+      {
+        "case": "lowercase_currency_rejected",
+        "expected_error_code": "invalid_currency",
+        "entity": {
+          "id": "019b3500-0000-7000-8000-000000000010",
+          "name": "Bad Currency",
+          "currency": "rub",
+          "opening_balance_minor": 0,
+          "opening_balance_at": "2026-12-01T00:00:00.000Z",
+          "archived_at": null,
+          "updated_at": "2026-12-19T08:00:00.000Z",
+          "deleted_at": null
+        }
+      },
+      {
+        "case": "four_letter_currency_rejected",
+        "expected_error_code": "invalid_currency",
+        "entity": {
+          "id": "019b3500-0000-7000-8000-000000000011",
+          "name": "Crypto Ticker",
+          "currency": "USDT",
+          "opening_balance_minor": 0,
+          "opening_balance_at": "2026-12-01T00:00:00.000Z",
+          "archived_at": null,
+          "updated_at": "2026-12-19T08:00:00.000Z",
+          "deleted_at": null
+        }
+      },
+      {
+        "case": "uuidv4_instead_of_uuidv7_rejected",
+        "expected_error_code": "invalid_uuidv7",
+        "entity": {
+          "id": "550e8400-e29b-41d4-a716-446655440000",
+          "name": "Wrong UUID version",
+          "currency": "USD",
+          "opening_balance_minor": 0,
+          "opening_balance_at": "2026-12-01T00:00:00.000Z",
+          "archived_at": null,
+          "updated_at": "2026-12-19T08:00:00.000Z",
+          "deleted_at": null
+        }
+      },
+      {
+        "case": "non_utc_timestamp_rejected",
+        "expected_error_code": "invalid_timestamp",
+        "entity": {
+          "id": "019b3500-0000-7000-8000-000000000012",
+          "name": "Offset Timestamp",
+          "currency": "RUB",
+          "opening_balance_minor": 0,
+          "opening_balance_at": "2026-12-01T03:00:00+03:00",
+          "archived_at": null,
+          "updated_at": "2026-12-19T08:00:00.000Z",
+          "deleted_at": null
+        }
+      },
+      {
+        "case": "blank_account_name_rejected",
+        "expected_error_code": "invalid_field",
+        "entity": {
+          "id": "019b3500-0000-7000-8000-000000000013",
+          "name": "   ",
+          "currency": "EUR",
+          "opening_balance_minor": 0,
+          "opening_balance_at": "2026-12-01T00:00:00.000Z",
+          "archived_at": null,
+          "updated_at": "2026-12-19T08:00:00.000Z",
+          "deleted_at": null
+        }
+      }
+    ]
+  },
+  "categories": {
+    "valid_tree": [
+      {
+        "id": "019b3500-0000-7000-8000-000000000101",
+        "parent_id": null,
+        "name": "Food & Dining",
+        "kind": "expense",
+        "color": "#e07a5f",
+        "icon": "utensils",
+        "updated_at": "2026-12-19T08:00:00.000Z",
+        "deleted_at": null
+      },
+      {
+        "id": "019b3500-0000-7000-8000-000000000102",
+        "parent_id": "019b3500-0000-7000-8000-000000000101",
+        "name": "Groceries",
+        "kind": "expense",
+        "color": null,
+        "icon": "shopping-basket",
+        "updated_at": "2026-12-19T08:00:01.000Z",
+        "deleted_at": null
+      },
+      {
+        "id": "019b3500-0000-7000-8000-000000000103",
+        "parent_id": null,
+        "name": "Income",
+        "kind": "income",
+        "color": "#2a9d8f",
+        "icon": "wallet",
+        "updated_at": "2026-12-19T08:00:02.000Z",
+        "deleted_at": null
+      }
+    ],
+    "invalid_mutations": [
+      {
+        "case": "level_3_category_rejected",
+        "expected_error_code": "category_depth_exceeded",
+        "entity": {
+          "id": "019b3500-0000-7000-8000-000000000199",
+          "parent_id": "019b3500-0000-7000-8000-000000000102",
+          "name": "Organic Produce",
+          "kind": "expense",
+          "color": null,
+          "icon": null,
+          "updated_at": "2026-12-19T08:01:00.000Z",
+          "deleted_at": null
+        }
+      },
+      {
+        "case": "self_parent_category_rejected",
+        "expected_error_code": "category_self_parent",
+        "entity": {
+          "id": "019b3500-0000-7000-8000-000000000198",
+          "parent_id": "019b3500-0000-7000-8000-000000000198",
+          "name": "Self Loop",
+          "kind": "expense",
+          "color": null,
+          "icon": null,
+          "updated_at": "2026-12-19T08:01:00.000Z",
+          "deleted_at": null
+        }
+      },
+      {
+        "case": "reparent_root_with_active_children_rejected",
+        "expected_error_code": "category_has_active_children",
+        "entity": {
+          "id": "019b3500-0000-7000-8000-000000000101",
+          "parent_id": "019b3500-0000-7000-8000-000000000103",
+          "name": "Food & Dining",
+          "kind": "expense",
+          "color": "#e07a5f",
+          "icon": "utensils",
+          "updated_at": "2026-12-19T08:02:00.000Z",
+          "deleted_at": null
+        }
+      },
+      {
+        "case": "child_kind_conflicts_with_parent_kind",
+        "expected_error_code": "category_kind_mismatch",
+        "entity": {
+          "id": "019b3500-0000-7000-8000-000000000197",
+          "parent_id": "019b3500-0000-7000-8000-000000000101",
+          "name": "Salary Bonus",
+          "kind": "income",
+          "color": null,
+          "icon": null,
+          "updated_at": "2026-12-19T08:02:00.000Z",
+          "deleted_at": null
+        }
+      }
+    ]
+  },
+  "origin_validation": {
+    "regex": "^(mobile|migration|agent:[a-z0-9][a-z0-9_-]{0,47})$",
+    "valid": [
+      "mobile",
+      "migration",
+      "agent:hermes",
+      "agent:claude",
+      "agent:receipt-parser",
+      "agent:bot_2026"
+    ],
+    "invalid": [
+      "",
+      "Mobile",
+      "agent:",
+      "agent:Hermes",
+      "agent:-bad",
+      "agent:bad space",
+      "web",
+      "agent:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ]
+  },
+  "transactions": {
+    "invalid": [
+      {
+        "case": "zero_amount_rejected",
+        "expected_error_code": "invalid_amount",
+        "entity": {
+          "id": "019b3500-0000-7000-8000-000000000290",
+          "account_id": "019b3500-0000-7000-8000-000000000001",
+          "category_id": "019b3500-0000-7000-8000-000000000102",
+          "type": "expense",
+          "amount_minor": 0,
+          "occurred_at": "2026-12-19T09:00:00.000Z",
+          "note": "Zero spend",
+          "tags": [],
+          "transfer_group_id": null,
+          "status": "confirmed",
+          "origin": "mobile",
+          "updated_at": "2026-12-19T09:00:00.000Z",
+          "deleted_at": null
+        }
+      },
+      {
+        "case": "negative_amount_rejected",
+        "expected_error_code": "invalid_amount",
+        "entity": {
+          "id": "019b3500-0000-7000-8000-000000000291",
+          "account_id": "019b3500-0000-7000-8000-000000000001",
+          "category_id": "019b3500-0000-7000-8000-000000000102",
+          "type": "expense",
+          "amount_minor": -500,
+          "occurred_at": "2026-12-19T09:00:00.000Z",
+          "note": "Negative spend",
+          "tags": [],
+          "transfer_group_id": null,
+          "status": "confirmed",
+          "origin": "mobile",
+          "updated_at": "2026-12-19T09:00:00.000Z",
+          "deleted_at": null
+        }
+      },
+      {
+        "case": "float_amount_rejected",
+        "expected_error_code": "invalid_amount",
+        "entity": {
+          "id": "019b3500-0000-7000-8000-000000000292",
+          "account_id": "019b3500-0000-7000-8000-000000000001",
+          "category_id": "019b3500-0000-7000-8000-000000000102",
+          "type": "expense",
+          "amount_minor": 12.34,
+          "occurred_at": "2026-12-19T09:00:00.000Z",
+          "note": "Float forbidden",
+          "tags": [],
+          "transfer_group_id": null,
+          "status": "confirmed",
+          "origin": "mobile",
+          "updated_at": "2026-12-19T09:00:00.000Z",
+          "deleted_at": null
+        }
+      },
+      {
+        "case": "transfer_missing_group_id_rejected",
+        "expected_error_code": "invalid_transfer",
+        "entity": {
+          "id": "019b3500-0000-7000-8000-000000000293",
+          "account_id": "019b3500-0000-7000-8000-000000000001",
+          "category_id": null,
+          "type": "transfer_out",
+          "amount_minor": 50000,
+          "occurred_at": "2026-12-19T09:00:00.000Z",
+          "note": null,
+          "tags": [],
+          "transfer_group_id": null,
+          "status": "confirmed",
+          "origin": "mobile",
+          "updated_at": "2026-12-19T09:00:00.000Z",
+          "deleted_at": null
+        }
+      },
+      {
+        "case": "transfer_with_category_rejected",
+        "expected_error_code": "invalid_transfer",
+        "entity": {
+          "id": "019b3500-0000-7000-8000-000000000294",
+          "account_id": "019b3500-0000-7000-8000-000000000001",
+          "category_id": "019b3500-0000-7000-8000-000000000102",
+          "type": "transfer_out",
+          "amount_minor": 50000,
+          "occurred_at": "2026-12-19T09:00:00.000Z",
+          "note": null,
+          "tags": [],
+          "transfer_group_id": "019b3500-0000-7000-8000-000000000999",
+          "status": "confirmed",
+          "origin": "mobile",
+          "updated_at": "2026-12-19T09:00:00.000Z",
+          "deleted_at": null
+        }
+      },
+      {
+        "case": "expense_with_transfer_group_id_rejected",
+        "expected_error_code": "invalid_transfer",
+        "entity": {
+          "id": "019b3500-0000-7000-8000-000000000295",
+          "account_id": "019b3500-0000-7000-8000-000000000001",
+          "category_id": "019b3500-0000-7000-8000-000000000102",
+          "type": "expense",
+          "amount_minor": 1000,
+          "occurred_at": "2026-12-19T09:00:00.000Z",
+          "note": null,
+          "tags": [],
+          "transfer_group_id": "019b3500-0000-7000-8000-000000000999",
+          "status": "confirmed",
+          "origin": "mobile",
+          "updated_at": "2026-12-19T09:00:00.000Z",
+          "deleted_at": null
+        }
+      },
+      {
+        "case": "invalid_origin_rejected",
+        "expected_error_code": "invalid_origin",
+        "entity": {
+          "id": "019b3500-0000-7000-8000-000000000296",
+          "account_id": "019b3500-0000-7000-8000-000000000001",
+          "category_id": "019b3500-0000-7000-8000-000000000102",
+          "type": "expense",
+          "amount_minor": 1000,
+          "occurred_at": "2026-12-19T09:00:00.000Z",
+          "note": null,
+          "tags": [],
+          "transfer_group_id": null,
+          "status": "confirmed",
+          "origin": "Agent:Hermes",
+          "updated_at": "2026-12-19T09:00:00.000Z",
+          "deleted_at": null
+        }
+      }
+    ]
+  },
+  "per_currency_aggregation": {
+    "description": "Strict per-currency balance and period summary with cross-currency transfer, draft exclusion, and tombstone exclusion",
+    "accounts": [
+      {
+        "id": "019b3500-0000-7000-8000-000000000001",
+        "name": "Cards RUB",
+        "currency": "RUB",
+        "opening_balance_minor": 1000000,
+        "opening_balance_at": "2026-12-01T00:00:00.000Z",
+        "archived_at": null,
+        "updated_at": "2026-12-01T00:00:00.000Z",
+        "deleted_at": null
+      },
+      {
+        "id": "019b3500-0000-7000-8000-000000000002",
+        "name": "USD Reserve",
+        "currency": "USD",
+        "opening_balance_minor": 50000,
+        "opening_balance_at": "2026-12-01T00:00:00.000Z",
+        "archived_at": null,
+        "updated_at": "2026-12-01T00:00:00.000Z",
+        "deleted_at": null
+      }
+    ],
+    "transactions": [
+      {
+        "id": "019b3500-0000-7000-8000-000000000301",
+        "account_id": "019b3500-0000-7000-8000-000000000001",
+        "category_id": "019b3500-0000-7000-8000-000000000102",
+        "type": "expense",
+        "amount_minor": 150000,
+        "occurred_at": "2026-12-10T12:00:00.000Z",
+        "note": "Weekly groceries",
+        "tags": ["food"],
+        "transfer_group_id": null,
+        "status": "confirmed",
+        "origin": "mobile",
+        "updated_at": "2026-12-10T12:00:00.000Z",
+        "deleted_at": null
+      },
+      {
+        "id": "019b3500-0000-7000-8000-000000000302",
+        "account_id": "019b3500-0000-7000-8000-000000000001",
+        "category_id": "019b3500-0000-7000-8000-000000000103",
+        "type": "income",
+        "amount_minor": 250000,
+        "occurred_at": "2026-12-11T09:30:00.000Z",
+        "note": "Freelance payout",
+        "tags": ["work"],
+        "transfer_group_id": null,
+        "status": "confirmed",
+        "origin": "agent:hermes",
+        "updated_at": "2026-12-11T09:30:00.000Z",
+        "deleted_at": null
+      },
+      {
+        "id": "019b3500-0000-7000-8000-000000000303",
+        "account_id": "019b3500-0000-7000-8000-000000000001",
+        "category_id": "019b3500-0000-7000-8000-000000000102",
+        "type": "expense",
+        "amount_minor": 45000,
+        "occurred_at": "2026-12-12T18:00:00.000Z",
+        "note": "Pending receipt check",
+        "tags": ["draft"],
+        "transfer_group_id": null,
+        "status": "draft",
+        "origin": "agent:hermes",
+        "updated_at": "2026-12-12T18:00:00.000Z",
+        "deleted_at": null
+      },
+      {
+        "id": "019b3500-0000-7000-8000-000000000304",
+        "account_id": "019b3500-0000-7000-8000-000000000001",
+        "category_id": "019b3500-0000-7000-8000-000000000102",
+        "type": "expense",
+        "amount_minor": 99900,
+        "occurred_at": "2026-12-13T10:00:00.000Z",
+        "note": "Deleted duplicate",
+        "tags": [],
+        "transfer_group_id": null,
+        "status": "confirmed",
+        "origin": "mobile",
+        "updated_at": "2026-12-13T10:05:00.000Z",
+        "deleted_at": "2026-12-13T10:05:00.000Z"
+      },
+      {
+        "id": "019b3500-0000-7000-8000-000000000305",
+        "account_id": "019b3500-0000-7000-8000-000000000001",
+        "category_id": null,
+        "type": "transfer_out",
+        "amount_minor": 95000,
+        "occurred_at": "2026-12-14T14:00:00.000Z",
+        "note": "FX conversion RUB -> USD",
+        "tags": ["fx"],
+        "transfer_group_id": "019b3500-0000-7000-8000-000000000900",
+        "status": "confirmed",
+        "origin": "mobile",
+        "updated_at": "2026-12-14T14:00:00.000Z",
+        "deleted_at": null
+      },
+      {
+        "id": "019b3500-0000-7000-8000-000000000306",
+        "account_id": "019b3500-0000-7000-8000-000000000002",
+        "category_id": null,
+        "type": "transfer_in",
+        "amount_minor": 1000,
+        "occurred_at": "2026-12-14T14:00:00.000Z",
+        "note": "FX conversion RUB -> USD",
+        "tags": ["fx"],
+        "transfer_group_id": "019b3500-0000-7000-8000-000000000900",
+        "status": "confirmed",
+        "origin": "mobile",
+        "updated_at": "2026-12-14T14:00:00.000Z",
+        "deleted_at": null
+      },
+      {
+        "id": "019b3500-0000-7000-8000-000000000307",
+        "account_id": "019b3500-0000-7000-8000-000000000002",
+        "category_id": "019b3500-0000-7000-8000-000000000101",
+        "type": "expense",
+        "amount_minor": 1250,
+        "occurred_at": "2026-12-15T19:00:00.000Z",
+        "note": "Dinner abroad",
+        "tags": ["travel"],
+        "transfer_group_id": null,
+        "status": "confirmed",
+        "origin": "mobile",
+        "updated_at": "2026-12-15T19:00:00.000Z",
+        "deleted_at": null
+      }
+    ],
+    "expected_account_balances": {
+      "019b3500-0000-7000-8000-000000000001": {
+        "currency": "RUB",
+        "confirmed_balance_minor": 1005000,
+        "draft_delta_minor": -45000
+      },
+      "019b3500-0000-7000-8000-000000000002": {
+        "currency": "USD",
+        "confirmed_balance_minor": 49750,
+        "draft_delta_minor": 0
+      }
+    },
+    "expected_currency_summary": {
+      "forbid_cross_currency_sum": true,
+      "by_currency": {
+        "RUB": {
+          "income_minor": 250000,
+          "expense_minor": 150000,
+          "net_minor": 100000
+        },
+        "USD": {
+          "income_minor": 0,
+          "expense_minor": 1250,
+          "net_minor": -1250
+        }
+      }
+    }
+  }
+}
