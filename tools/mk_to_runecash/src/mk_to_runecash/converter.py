@@ -125,6 +125,17 @@ def _row_dedupe_key(row: RawTransactionRow) -> tuple[Any, ...]:
     )
 
 
+def _row_transition_key(row: RawTransactionRow) -> tuple[Any, ...]:
+    """Time, amount and exact balance transition, excluding editable descriptive fields."""
+    return (
+        row.occurred_at_utc,
+        row.tx_type,
+        row.amount_minor,
+        row.prev_balance_minor,
+        row.computed_balance_minor,
+    )
+
+
 def _is_contiguous_subsequence(
     needle: list[tuple[Any, ...]], haystack: list[tuple[Any, ...]]
 ) -> bool:
@@ -388,6 +399,39 @@ def _merge_account_segments(
         if seg.closing_balance_minor != cur_opening:
             return "balance_mismatch"
         return None
+
+    # Two exports declaring exactly the same period with identical financial
+    # transitions but different descriptive fields are ambiguous: they may be an
+    # edited re-export or distinct same-minute operations. There is no stable
+    # source-row identity to choose between those interpretations, so reject the
+    # input instead of duplicating both versions.
+    for left_idx, left in enumerate(non_empty):
+        for right in non_empty[left_idx + 1 :]:
+            if (
+                left.opening_balance_at_utc is None
+                or left.period_end_utc is None
+                or left.opening_balance_at_utc != right.opening_balance_at_utc
+                or left.period_end_utc != right.period_end_utc
+            ):
+                continue
+            left_transitions = [_row_transition_key(r) for r in left.rows]
+            if left_transitions != [_row_transition_key(r) for r in right.rows]:
+                continue
+            if [_row_dedupe_key(r) for r in left.rows] == [
+                _row_dedupe_key(r) for r in right.rows
+            ]:
+                continue
+            raise MigrationError(
+                f"Ambiguous same-period exports for account {account_name!r}: "
+                f"both declare {left.opening_balance_at_utc}..{left.period_end_utc} "
+                "with identical time/amount/balance transitions, but different "
+                "categories, notes or tags; cannot determine whether rows are edits "
+                "or distinct operations",
+                code="overlap_conflict",
+                file_path=right.file_path,
+                sheet=right.sheet_name,
+                row=right.rows[0].row_num,
+            )
 
     first = non_empty[0]
     merged_rows: list[RawTransactionRow] = list(first.rows)

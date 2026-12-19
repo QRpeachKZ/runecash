@@ -1765,6 +1765,101 @@ def test_negative_edited_overlap_zero_net_rejected(tmp_path: Path) -> None:
     assert not out.exists()
 
 
+def test_negative_same_period_category_and_note_edits_rejected(tmp_path: Path) -> None:
+    """Same-period re-export with both categories and notes edited is an overlap conflict."""
+    cat_map = tmp_path / "map.json"
+    cat_map.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "mappings": [
+                    {
+                        "source_parent": "Food",
+                        "source_category": "Coffee",
+                        "parent": "Food",
+                        "child": "Coffee",
+                        "kind": "expense",
+                    },
+                    {
+                        "source_parent": "Food",
+                        "source_category": "Tea",
+                        "parent": "Food",
+                        "child": "Tea",
+                        "kind": "expense",
+                    },
+                    {
+                        "source_parent": "",
+                        "source_category": "RefundA",
+                        "parent": "RefundA",
+                        "child": None,
+                        "kind": "income",
+                    },
+                    {
+                        "source_parent": "",
+                        "source_category": "RefundB",
+                        "parent": "RefundB",
+                        "child": None,
+                        "kind": "income",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def build(name: str, expense_category: str, refund_category: str, note_suffix: str) -> Path:
+        xlsx = tmp_path / name
+        wb = openpyxl.Workbook()
+        _write_mk_sheet(
+            wb.active,
+            account_name="Wallet USD",
+            currency="USD",
+            period="2/10/2026 - 2/10/2026",
+            opening="100.00",
+            total_income="10.00",
+            total_expense="10.00",
+            closing="100.00",
+            rows=[
+                [
+                    "2/10/2026",
+                    "14:00",
+                    "Income",
+                    "",
+                    refund_category,
+                    "10.00",
+                    "100.00",
+                    f"refund {note_suffix}",
+                    "",
+                    "",
+                ],
+                [
+                    "2/10/2026",
+                    "14:00",
+                    "Expense",
+                    "Food",
+                    expense_category,
+                    "10.00",
+                    "90.00",
+                    f"purchase {note_suffix}",
+                    "",
+                    "",
+                ],
+            ],
+        )
+        wb.save(xlsx)
+        return xlsx
+
+    f1 = build("same_day_v1.xlsx", "Coffee", "RefundA", "v1")
+    f2 = build("same_day_v2.xlsx", "Tea", "RefundB", "v2")
+    out = tmp_path / "same_day_edited.json"
+    res = _run_cli(
+        "convert", str(f1), str(f2), "--map", str(cat_map), "--tz", "UTC", "--out", str(out)
+    )
+    assert res.returncode != 0
+    assert "overlap_conflict" in res.stderr
+    assert not out.exists()
+
+
 def test_e2e_homonymous_two_level_categories_allowed(tmp_path: Path) -> None:
     """A child category sharing a name with a separate root is a valid 2-level tree."""
     xlsx = tmp_path / "homonymous.xlsx"
