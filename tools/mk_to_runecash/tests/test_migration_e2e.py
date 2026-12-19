@@ -2036,3 +2036,202 @@ def test_negative_excel_midnight_datetime_without_time_and_bool_schema_version(
                 "transactions": [],
             }
         )
+
+
+def test_e2e_opening_balance_date_preserved_when_earlier_sheet_lacks_period(
+    tmp_path: Path,
+) -> None:
+    """Later sheet's Period must never shift an earlier sheet's opening_balance_at past first tx."""
+    cat_map = tmp_path / "map.json"
+    cat_map.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "mappings": [
+                    {
+                        "source_parent": "Food",
+                        "source_category": "Coffee",
+                        "parent": "Food",
+                        "child": "Coffee",
+                        "kind": "expense",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # January sheet has NO Period metadata row, opening=100.00, tx on Jan 10.
+    jan = tmp_path / "jan_no_period.xlsx"
+    wb1 = openpyxl.Workbook()
+    ws1 = wb1.active
+    ws1.title = "Wallet USD"
+    ws1.append(["Account", "Wallet USD", "Currency", "USD"])
+    ws1.append(["Opening balance", "100.00", "Total income", "0.00"])
+    ws1.append(["Total expense", "10.00", "Closing balance", "90.00"])
+    ws1.append([])
+    ws1.append(["Date", "Time", "Type", "Parent Category", "Category", "Amount", "Balance", "Note"])
+    ws1.append(["1/10/2026", "09:00", "Expense", "Food", "Coffee", "10.00", "90.00", "Jan coffee"])
+    wb1.save(jan)
+
+    # February sheet HAS Period 2/1/2026 - 2/28/2026.
+    feb = tmp_path / "feb_with_period.xlsx"
+    wb2 = openpyxl.Workbook()
+    _write_mk_sheet(
+        wb2.active,
+        account_name="Wallet USD",
+        currency="USD",
+        period="2/1/2026 - 2/28/2026",
+        opening="90.00",
+        total_income="0.00",
+        total_expense="5.00",
+        closing="85.00",
+        rows=[
+            [
+                "2/5/2026",
+                "10:00",
+                "Expense",
+                "Food",
+                "Coffee",
+                "5.00",
+                "85.00",
+                "Feb coffee",
+                "",
+                "",
+            ],
+        ],
+    )
+    wb2.save(feb)
+
+    out = tmp_path / "merged_period.json"
+    res = _run_cli(
+        "convert", str(jan), str(feb), "--map", str(cat_map), "--tz", "UTC", "--out", str(out)
+    )
+    assert res.returncode == 0, res.stderr
+    snap = json.loads(out.read_text(encoding="utf-8"))
+    acc = snap["accounts"][0]
+    assert acc["opening_balance_minor"] == 10000
+    assert acc["opening_balance_at"] == "2026-01-10T00:00:00.000Z"
+    assert acc["opening_balance_at"] <= snap["transactions"][0]["occurred_at"]
+
+
+def test_e2e_stacked_footer_summary_below_table_accepted(tmp_path: Path) -> None:
+    """A 2-row stacked summary block beneath the blank separator row must parse cleanly."""
+    xlsx = tmp_path / "footer_summary.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Wallet USD"
+    ws.append(["Account", "Wallet USD", "Currency", "USD"])
+    ws.append(["Date", "Time", "Type", "Parent Category", "Category", "Amount", "Balance", "Note"])
+    ws.append(["1/10/2026", "10:00", "Expense", "Food", "Coffee", "20.00", "80.00", "Coffee"])
+    ws.append([])
+    # Stacked summary below table: value "20.00" sits in col C (same column as "Type").
+    ws.append(["Opening balance", "Total income", "Total expense", "Closing balance"])
+    ws.append(["100.00", "0.00", "20.00", "80.00"])
+    wb.save(xlsx)
+
+    cat_map = tmp_path / "map.json"
+    cat_map.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "mappings": [
+                    {
+                        "source_parent": "Food",
+                        "source_category": "Coffee",
+                        "parent": "Food",
+                        "child": "Coffee",
+                        "kind": "expense",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out = tmp_path / "footer_summary.json"
+    res = _run_cli("convert", str(xlsx), "--map", str(cat_map), "--tz", "UTC", "--out", str(out))
+    assert res.returncode == 0, res.stderr
+    snap = json.loads(out.read_text(encoding="utf-8"))
+    balances = validate_snapshot_v1(snap, require_migration_rules=True)
+    assert balances[snap["accounts"][0]["id"]] == 8000
+
+
+def test_e2e_same_minute_distinct_ops_repeating_balance_transition_merge(tmp_path: Path) -> None:
+    """Distinct same-minute ops that repeat a balance transition (100->90) must merge cleanly."""
+    cat_map = tmp_path / "map.json"
+    cat_map.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "mappings": [
+                    {
+                        "source_parent": "Food",
+                        "source_category": "Coffee",
+                        "parent": "Food",
+                        "child": "Coffee",
+                        "kind": "expense",
+                    },
+                    {
+                        "source_parent": "Food",
+                        "source_category": "Tea",
+                        "parent": "Food",
+                        "child": "Tea",
+                        "kind": "expense",
+                    },
+                    {
+                        "source_parent": "",
+                        "source_category": "Refund",
+                        "parent": "Refund",
+                        "child": None,
+                        "kind": "income",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    f1 = tmp_path / "part1.xlsx"
+    wb1 = openpyxl.Workbook()
+    _write_mk_sheet(
+        wb1.active,
+        account_name="Wallet USD",
+        currency="USD",
+        period="2/10/2026 - 2/10/2026",
+        opening="100.00",
+        total_income="10.00",
+        total_expense="10.00",
+        closing="100.00",
+        rows=[
+            ["2/10/2026", "14:00", "Income", "", "Refund", "10.00", "100.00", "Refund", "", ""],
+            ["2/10/2026", "14:00", "Expense", "Food", "Coffee", "10.00", "90.00", "Coffee", "", ""],
+        ],
+    )
+    wb1.save(f1)
+
+    f2 = tmp_path / "part2.xlsx"
+    wb2 = openpyxl.Workbook()
+    _write_mk_sheet(
+        wb2.active,
+        account_name="Wallet USD",
+        currency="USD",
+        period="2/10/2026 - 2/10/2026",
+        opening="100.00",
+        total_income="0.00",
+        total_expense="10.00",
+        closing="90.00",
+        rows=[
+            ["2/10/2026", "14:00", "Expense", "Food", "Tea", "10.00", "90.00", "Tea", "", ""],
+        ],
+    )
+    wb2.save(f2)
+
+    out = tmp_path / "distinct_same_min.json"
+    res = _run_cli(
+        "convert", str(f1), str(f2), "--map", str(cat_map), "--tz", "UTC", "--out", str(out)
+    )
+    assert res.returncode == 0, res.stderr
+    snap = json.loads(out.read_text(encoding="utf-8"))
+    assert [t["note"] for t in snap["transactions"]] == ["Coffee", "Refund", "Tea"]
+    balances = validate_snapshot_v1(snap, require_migration_rules=True)
+    assert balances[snap["accounts"][0]["id"]] == 9000

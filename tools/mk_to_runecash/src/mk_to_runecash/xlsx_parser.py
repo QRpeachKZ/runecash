@@ -310,6 +310,39 @@ def _parse_inline_kv(cell_val: object) -> tuple[str, str] | None:
     return None
 
 
+def _detect_stacked_summary_row(
+    ws: Any,
+    row_num: int,
+    max_col: int,
+    row_set: set[int],
+) -> list[tuple[int, str]] | None:
+    """Return `(0-based col_idx, summary_key)` pairs if `row_num` is a stacked summary
+    header whose values sit directly underneath in `row_num + 1`, else `None`."""
+    if (row_num + 1) not in row_set:
+        return None
+    row_cells = [ws.cell(row=row_num, column=c) for c in range(1, max_col + 1)]
+    label_cols: list[tuple[int, str]] = []
+    for idx, cell in enumerate(row_cells):
+        if isinstance(cell.value, str):
+            k = _find_summary_key(cell.value)
+            if k is not None:
+                label_cols.append((idx, k))
+    if len(label_cols) < 2:
+        return None
+    adjacent_horizontal = all(
+        (col_idx + 1 < len(row_cells))
+        and row_cells[col_idx + 1].value is not None
+        and _find_summary_key(str(row_cells[col_idx + 1].value)) is None
+        for col_idx, _ in label_cols
+    )
+    if adjacent_horizontal:
+        return None
+    next_cells = [ws.cell(row=row_num + 1, column=c) for c in range(1, max_col + 1)]
+    if not all(next_cells[col_idx].value is not None for col_idx, _ in label_cols):
+        return None
+    return label_cols
+
+
 def _scan_summary_rows(
     ws: Any,
     row_indices: list[int],
@@ -340,34 +373,15 @@ def _scan_summary_rows(
 
     row_set = set(row_indices)
     for r in row_indices:
-        row_cells = [ws.cell(row=r, column=c) for c in range(1, max_col + 1)]
-        # First detect a stacked summary header row (2+ summary labels on the same row
-        # with values directly underneath in row r+1).
-        label_cols: list[tuple[int, str]] = []
-        for idx, cell in enumerate(row_cells):
-            if isinstance(cell.value, str):
-                k = _find_summary_key(cell.value)
-                if k is not None:
-                    label_cols.append((idx, k))
-
-        if len(label_cols) >= 2 and (r + 1) in row_set:
-            # Check whether this row has values to the right or below.
+        stacked = _detect_stacked_summary_row(ws, r, max_col, row_set)
+        if stacked is not None:
             next_cells = [ws.cell(row=r + 1, column=c) for c in range(1, max_col + 1)]
-            adjacent_horizontal = all(
-                (col_idx + 1 < len(row_cells))
-                and row_cells[col_idx + 1].value is not None
-                and _find_summary_key(str(row_cells[col_idx + 1].value)) is None
-                for col_idx, _ in label_cols
-            )
-            if not adjacent_horizontal:
-                all_below_present = all(
-                    next_cells[col_idx].value is not None for col_idx, _ in label_cols
-                )
-                if all_below_present:
-                    for col_idx, k in label_cols:
-                        raw_val = _raw_money_value(next_cells[col_idx], raw_nums)
-                        record(k, raw_val, r + 1)
-                    continue
+            for col_idx, k in stacked:
+                raw_val = _raw_money_value(next_cells[col_idx], raw_nums)
+                record(k, raw_val, r + 1)
+            continue
+
+        row_cells = [ws.cell(row=r, column=c) for c in range(1, max_col + 1)]
 
         # Horizontal `Label | Value` pairs and inline `Label: Value` cells.
         col_idx = 0
@@ -524,8 +538,29 @@ def _require_footer_only_below(
     populated transaction columns without a footer/summary marker) is an error.
     """
     date_col = col_map.get("date")
+    max_col = ws.max_column or (max(table_cols) if table_cols else 0)
+    footer_row_set = set(range(first_row, last_row + 1))
+    # Track rows confirmed as stacked summary value rows (labels on row r, values on row r+1).
+    stacked_value_rows: set[int] = set()
     for r in range(first_row, last_row + 1):
-        if _is_row_blank(ws, r, table_cols):
+        stacked = _detect_stacked_summary_row(ws, r, max_col, footer_row_set)
+        if stacked is not None:
+            label_col_indices = {col_idx for col_idx, _ in stacked}
+            next_row = r + 1
+            non_empty_indices = {
+                c - 1
+                for c in range(1, max_col + 1)
+                if ws.cell(row=next_row, column=c).value is not None
+                and (
+                    not isinstance(ws.cell(row=next_row, column=c).value, str)
+                    or bool(ws.cell(row=next_row, column=c).value.strip())
+                )
+            }
+            if non_empty_indices <= label_col_indices:
+                stacked_value_rows.add(next_row)
+
+    for r in range(first_row, last_row + 1):
+        if r in stacked_value_rows or _is_row_blank(ws, r, table_cols):
             continue
         cells = [ws.cell(row=r, column=c).value for c in table_cols]
         has_summary_label = any(

@@ -298,23 +298,49 @@ def _merge_account_segments(
             r.computed_balance_minor,
         )
 
+    def _row_core_key(r: RawTransactionRow) -> tuple[Any, ...]:
+        return (
+            r.occurred_at_utc,
+            r.tx_type,
+            r.amount_minor,
+            r.parent_category,
+            r.category,
+            r.prev_balance_minor,
+            r.computed_balance_minor,
+        )
+
     def _row_day_bounds(r: RawTransactionRow) -> tuple[str, str]:
         assert r.occurred_at_dt is not None
         local_day = r.occurred_at_dt.astimezone(tz).date()
         return start_of_local_day_utc(local_day, tz), end_of_local_day_utc(local_day, tz)
+
+    def _has_edited_overlap(
+        seg_rows: list[RawTransactionRow],
+        cur_rows: list[RawTransactionRow],
+        cur_core_keys: set[tuple[Any, ...]],
+        cur_fin_seq: list[tuple[Any, ...]],
+    ) -> bool:
+        """Detect edited re-exports without false-positiving on distinct same-minute ops."""
+        if any(_row_core_key(r) in cur_core_keys for r in seg_rows):
+            return True
+        seg_fin_seq = [_row_financial_key(r) for r in seg_rows]
+        if len(seg_fin_seq) >= 2 and _is_contiguous_subsequence(seg_fin_seq, cur_fin_seq):
+            return True
+        return len(cur_fin_seq) >= 2 and _is_contiguous_subsequence(cur_fin_seq, seg_fin_seq)
 
     def _can_concat_after(
         seg: ParsedSheet,
         cur_rows: list[RawTransactionRow],
         cur_closing: int,
         cur_period_end: str | None,
-        cur_fin_keys: set[tuple[Any, ...]],
+        cur_core_keys: set[tuple[Any, ...]],
+        cur_fin_seq: list[tuple[Any, ...]],
     ) -> str | None:
         """Return None if `seg` can validly append after `cur_rows` with zero overlap,
         or a diagnostic error code/reason."""
         if seg.rows[0].occurred_at_utc < cur_rows[-1].occurred_at_utc:
             return "overlap_conflict"
-        if any(_row_financial_key(r) in cur_fin_keys for r in seg.rows):
+        if _has_edited_overlap(seg.rows, cur_rows, cur_core_keys, cur_fin_seq):
             return "overlap_conflict"
         last_day_start, _ = _row_day_bounds(cur_rows[-1])
         if seg.opening_balance_at_utc is not None and seg.opening_balance_at_utc < last_day_start:
@@ -331,15 +357,16 @@ def _merge_account_segments(
         cur_rows: list[RawTransactionRow],
         cur_opening: int,
         cur_period_start: str | None,
-        cur_fin_keys: set[tuple[Any, ...]],
+        cur_core_keys: set[tuple[Any, ...]],
+        cur_fin_seq: list[tuple[Any, ...]],
     ) -> str | None:
         """Return None if `seg` can validly prepend before `cur_rows` with zero overlap,
         or a diagnostic error code/reason."""
         if seg.rows[-1].occurred_at_utc > cur_rows[0].occurred_at_utc:
             return "overlap_conflict"
-        if any(_row_financial_key(r) in cur_fin_keys for r in seg.rows):
+        if _has_edited_overlap(seg.rows, cur_rows, cur_core_keys, cur_fin_seq):
             return "overlap_conflict"
-        first_day_start, first_day_end = _row_day_bounds(cur_rows[0])
+        _, first_day_end = _row_day_bounds(cur_rows[0])
         if seg.period_end_utc is not None and seg.period_end_utc > first_day_end:
             return "overlap_conflict"
         prev_day_start, _ = _row_day_bounds(seg.rows[-1])
@@ -352,19 +379,17 @@ def _merge_account_segments(
     first = non_empty[0]
     merged_rows: list[RawTransactionRow] = list(first.rows)
     merged_keys: list[tuple[Any, ...]] = [_row_dedupe_key(r) for r in merged_rows]
-    merged_fin_keys: set[tuple[Any, ...]] = {_row_financial_key(r) for r in merged_rows}
+    merged_core_keys: set[tuple[Any, ...]] = {_row_core_key(r) for r in merged_rows}
+    merged_fin_seq: list[tuple[Any, ...]] = [_row_financial_key(r) for r in merged_rows]
     merged_opening = first.opening_balance_minor
     merged_closing = first.closing_balance_minor
+    # Tie opening_balance_at strictly to the segment that defines the start of merged_rows.
     merged_opening_at_utc = first.opening_balance_at_utc
     merged_period_end_utc = first.period_end_utc
     deduped_count = 0
 
-    def _expand_period_bounds(seg: ParsedSheet) -> None:
-        nonlocal merged_opening_at_utc, merged_period_end_utc
-        if seg.opening_balance_at_utc is not None and (
-            merged_opening_at_utc is None or seg.opening_balance_at_utc < merged_opening_at_utc
-        ):
-            merged_opening_at_utc = seg.opening_balance_at_utc
+    def _update_period_end(seg: ParsedSheet) -> None:
+        nonlocal merged_period_end_utc
         if seg.period_end_utc is not None and (
             merged_period_end_utc is None or seg.period_end_utc > merged_period_end_utc
         ):
@@ -380,19 +405,38 @@ def _merge_account_segments(
             # Case 1a: Segment is completely contained in already-merged history.
             if _is_contiguous_subsequence(seg_keys, merged_keys):
                 deduped_count += len(seg.rows)
-                _expand_period_bounds(seg)
+                if (
+                    merged_keys[: len(seg_keys)] == seg_keys
+                    and seg.opening_balance_at_utc is not None
+                    and (
+                        merged_opening_at_utc is None
+                        or seg.opening_balance_at_utc < merged_opening_at_utc
+                    )
+                ):
+                    merged_opening_at_utc = seg.opening_balance_at_utc
+                _update_period_end(seg)
                 progressed = True
                 continue
 
             # Case 1b: Already-merged history is completely contained in segment.
             if _is_contiguous_subsequence(merged_keys, seg_keys):
                 deduped_count += len(merged_rows)
+                starts_same_row = seg_keys[: len(merged_keys)] == merged_keys
                 merged_rows = list(seg.rows)
                 merged_keys = list(seg_keys)
-                merged_fin_keys = {_row_financial_key(r) for r in merged_rows}
+                merged_core_keys = {_row_core_key(r) for r in merged_rows}
+                merged_fin_seq = [_row_financial_key(r) for r in merged_rows]
                 merged_opening = seg.opening_balance_minor
                 merged_closing = seg.closing_balance_minor
-                _expand_period_bounds(seg)
+                if not starts_same_row or (
+                    seg.opening_balance_at_utc is not None
+                    and (
+                        merged_opening_at_utc is None
+                        or seg.opening_balance_at_utc < merged_opening_at_utc
+                    )
+                ):
+                    merged_opening_at_utc = seg.opening_balance_at_utc
+                _update_period_end(seg)
                 progressed = True
                 continue
 
@@ -416,9 +460,10 @@ def _merge_account_segments(
                 new_rows = seg.rows[suffix_overlap:]
                 merged_rows.extend(new_rows)
                 merged_keys.extend(seg_keys[suffix_overlap:])
-                merged_fin_keys.update(_row_financial_key(r) for r in new_rows)
+                merged_core_keys.update(_row_core_key(r) for r in new_rows)
+                merged_fin_seq.extend(_row_financial_key(r) for r in new_rows)
                 merged_closing = seg.closing_balance_minor
-                _expand_period_bounds(seg)
+                _update_period_end(seg)
                 progressed = True
                 continue
 
@@ -427,39 +472,54 @@ def _merge_account_segments(
                 new_rows = seg.rows[:-prefix_overlap]
                 merged_rows = [*new_rows, *merged_rows]
                 merged_keys = [*seg_keys[:-prefix_overlap], *merged_keys]
-                merged_fin_keys.update(_row_financial_key(r) for r in new_rows)
+                merged_core_keys.update(_row_core_key(r) for r in new_rows)
+                merged_fin_seq = [*(_row_financial_key(r) for r in new_rows), *merged_fin_seq]
                 merged_opening = seg.opening_balance_minor
-                _expand_period_bounds(seg)
+                merged_opening_at_utc = seg.opening_balance_at_utc
+                _update_period_end(seg)
                 progressed = True
                 continue
 
             # Case 3a: Zero-overlap adjacent append.
             if (
                 _can_concat_after(
-                    seg, merged_rows, merged_closing, merged_period_end_utc, merged_fin_keys
+                    seg,
+                    merged_rows,
+                    merged_closing,
+                    merged_period_end_utc,
+                    merged_core_keys,
+                    merged_fin_seq,
                 )
                 is None
             ):
                 merged_rows.extend(seg.rows)
                 merged_keys.extend(seg_keys)
-                merged_fin_keys.update(_row_financial_key(r) for r in seg.rows)
+                merged_core_keys.update(_row_core_key(r) for r in seg.rows)
+                merged_fin_seq.extend(_row_financial_key(r) for r in seg.rows)
                 merged_closing = seg.closing_balance_minor
-                _expand_period_bounds(seg)
+                _update_period_end(seg)
                 progressed = True
                 continue
 
             # Case 3b: Zero-overlap adjacent prepend (e.g. shorter earlier mid-minute split).
             if (
                 _can_concat_before(
-                    seg, merged_rows, merged_opening, merged_opening_at_utc, merged_fin_keys
+                    seg,
+                    merged_rows,
+                    merged_opening,
+                    merged_opening_at_utc,
+                    merged_core_keys,
+                    merged_fin_seq,
                 )
                 is None
             ):
                 merged_rows = [*seg.rows, *merged_rows]
                 merged_keys = [*seg_keys, *merged_keys]
-                merged_fin_keys.update(_row_financial_key(r) for r in seg.rows)
+                merged_core_keys.update(_row_core_key(r) for r in seg.rows)
+                merged_fin_seq = [*(_row_financial_key(r) for r in seg.rows), *merged_fin_seq]
                 merged_opening = seg.opening_balance_minor
-                _expand_period_bounds(seg)
+                merged_opening_at_utc = seg.opening_balance_at_utc
+                _update_period_end(seg)
                 progressed = True
                 continue
 
@@ -468,10 +528,20 @@ def _merge_account_segments(
         if not progressed:
             seg = next_pending[0]
             after_err = _can_concat_after(
-                seg, merged_rows, merged_closing, merged_period_end_utc, merged_fin_keys
+                seg,
+                merged_rows,
+                merged_closing,
+                merged_period_end_utc,
+                merged_core_keys,
+                merged_fin_seq,
             )
             before_err = _can_concat_before(
-                seg, merged_rows, merged_opening, merged_opening_at_utc, merged_fin_keys
+                seg,
+                merged_rows,
+                merged_opening,
+                merged_opening_at_utc,
+                merged_core_keys,
+                merged_fin_seq,
             )
             if after_err == "overlap_conflict" and before_err == "overlap_conflict":
                 raise MigrationError(
@@ -533,13 +603,16 @@ def _merge_account_segments(
             merged_rows=merged_rows,
         )
 
-    if merged_opening_at_utc is not None:
+    earliest_dt = merged_rows[0].occurred_at_dt
+    assert earliest_dt is not None
+    earliest_day_start = start_of_local_day_utc(earliest_dt.astimezone(tz).date(), tz)
+    if (
+        merged_opening_at_utc is not None
+        and merged_opening_at_utc <= merged_rows[0].occurred_at_utc
+    ):
         opening_at = merged_opening_at_utc
     else:
-        earliest_dt = merged_rows[0].occurred_at_dt
-        assert earliest_dt is not None
-        local_day = earliest_dt.astimezone(tz).date()
-        opening_at = start_of_local_day_utc(local_day, tz)
+        opening_at = earliest_day_start
 
     return (
         _MergedAccount(
