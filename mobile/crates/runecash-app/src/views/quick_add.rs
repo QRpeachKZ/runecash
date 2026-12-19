@@ -623,7 +623,7 @@ fn build_keypad(
         pad = pad.child(r_el);
     }
 
-    let date_label = format_short_date(&s.quick_occurred_at, t.today);
+    let date_label = format_short_date(&s.effective_occurred_at(), t.today);
     let submit_text = if has_op {
         t.calculate_action
     } else {
@@ -799,11 +799,8 @@ pub fn category_picker_modal(s: &AppState, p: &ThemePalette, t: &Copy) -> El {
 }
 
 pub fn date_time_modal(s: &AppState, p: &ThemePalette, t: &Copy) -> El {
-    let display = s
-        .quick_occurred_at
-        .get(..16)
-        .unwrap_or(&s.quick_occurred_at)
-        .replace('T', " ");
+    let effective = s.effective_occurred_at();
+    let display = effective.get(..16).unwrap_or(&effective).replace('T', " ");
     col()
         .key("date-time-modal")
         .absolute(0.0, 0.0)
@@ -868,6 +865,7 @@ pub fn date_time_modal(s: &AppState, p: &ThemePalette, t: &Copy) -> El {
                         .child(
                             secondary_button("date-now", t.now_btn, p, |s: &mut AppState| {
                                 s.quick_occurred_at = runecash_domain::now_utc_rfc3339_ms();
+                                s.quick_date_overridden = false;
                             })
                             .grow(1.0),
                         )

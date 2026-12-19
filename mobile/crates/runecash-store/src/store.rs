@@ -350,6 +350,75 @@ impl Store {
         Ok(item)
     }
 
+    /// Soft-deletes BOTH legs of a transfer pair in one transaction so account balances
+    /// never keep a half-deleted transfer. Returns the number of legs updated.
+    pub fn soft_delete_transfer_group(
+        &self,
+        group_id: &str,
+        deleted_at: String,
+    ) -> Result<usize, StoreError> {
+        validate_timestamp(&deleted_at)?;
+        let sql_tx = self.conn.unchecked_transaction()?;
+        let mut legs = load_transfer_pair_tx(&sql_tx, group_id)?;
+        if legs.is_empty() {
+            return Err(StoreError::NotFound(format!("Transfer group '{group_id}'")));
+        }
+        for leg in &mut legs {
+            leg.deleted_at = Some(deleted_at.clone());
+            leg.updated_at = deleted_at.clone();
+            upsert_transaction_tx(&sql_tx, leg)?;
+            enqueue_outbox_tx(
+                &sql_tx,
+                SyncEntityType::Transaction,
+                &leg.id,
+                &leg.updated_at,
+            )?;
+        }
+        let updated = legs.len();
+        sql_tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Upserts one transfer leg; when `propagate_status` is set, the sibling leg receives
+    /// the same status and `updated_at` in the same transaction (confirming a draft
+    /// transfer must confirm both legs, otherwise balances diverge).
+    pub fn update_transfer_leg(
+        &self,
+        leg: &Transaction,
+        propagate_status: bool,
+    ) -> Result<(), StoreError> {
+        leg.validate()?;
+        let sql_tx = self.conn.unchecked_transaction()?;
+        validate_tx_origin_and_fks(&sql_tx, leg)?;
+        upsert_transaction_tx(&sql_tx, leg)?;
+        enqueue_outbox_tx(
+            &sql_tx,
+            SyncEntityType::Transaction,
+            &leg.id,
+            &leg.updated_at,
+        )?;
+        if propagate_status && let Some(group_id) = &leg.transfer_group_id {
+            let siblings = load_transfer_pair_tx(&sql_tx, group_id)?;
+            for sibling in siblings {
+                if sibling.id == leg.id {
+                    continue;
+                }
+                let mut sibling = sibling;
+                sibling.status = leg.status;
+                sibling.updated_at = leg.updated_at.clone();
+                upsert_transaction_tx(&sql_tx, &sibling)?;
+                enqueue_outbox_tx(
+                    &sql_tx,
+                    SyncEntityType::Transaction,
+                    &sibling.id,
+                    &sibling.updated_at,
+                )?;
+            }
+        }
+        sql_tx.commit()?;
+        Ok(())
+    }
+
     // ------------------------------------------------------------------------
     // Sync Outbox & Sync State
     // ------------------------------------------------------------------------
@@ -359,6 +428,22 @@ impl Store {
             .conn
             .query_row("SELECT COUNT(*) FROM sync_outbox", [], |r| r.get(0))?;
         Ok(count.max(0) as usize)
+    }
+
+    /// Current `local_rev` of an outbox row, or `None` when the entity is not queued.
+    pub fn outbox_local_rev(
+        &self,
+        entity_type: SyncEntityType,
+        entity_id: &str,
+    ) -> Result<Option<i64>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT local_rev FROM sync_outbox WHERE entity_type = ?1 AND entity_id = ?2",
+                params![entity_type.as_str(), entity_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(StoreError::from)
     }
 
     pub fn outbox_rejected_count(&self) -> Result<usize, StoreError> {
@@ -371,18 +456,32 @@ impl Store {
     }
 
     /// Reads up to `limit` pending outbox entries (non-rejected first, in topological order).
+    /// Child categories are selected only once their parent is no longer pending in the
+    /// outbox, and roots rank before children BEFORE the LIMIT is applied: otherwise a
+    /// batch cut between a child and its not-yet-acked parent gets the child rejected by
+    /// the server with no automatic retry.
     pub fn pending_outbox_batch(&self, limit: usize) -> Result<Vec<OutboxEntry>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT entity_type, entity_id, queued_updated_at, local_rev, last_error_code, last_error_message
-             FROM sync_outbox
-             WHERE last_error_code IS NULL
+            "SELECT o.entity_type, o.entity_id, o.queued_updated_at, o.local_rev, o.last_error_code, o.last_error_message
+             FROM sync_outbox o
+             LEFT JOIN categories c ON o.entity_type = 'category' AND c.id = o.entity_id
+             WHERE o.last_error_code IS NULL
+               AND (
+                 o.entity_type != 'category'
+                 OR c.parent_id IS NULL
+                 OR NOT EXISTS (
+                   SELECT 1 FROM sync_outbox p
+                   WHERE p.entity_type = 'category' AND p.entity_id = c.parent_id
+                 )
+               )
              ORDER BY
-               CASE entity_type
+               CASE o.entity_type
                  WHEN 'account' THEN 0
                  WHEN 'category' THEN 1
                  ELSE 2
                END ASC,
-               queued_updated_at ASC
+               CASE WHEN o.entity_type = 'category' AND c.parent_id IS NOT NULL THEN 1 ELSE 0 END ASC,
+               o.queued_updated_at ASC
              LIMIT ?1",
         )?;
         let rows = stmt.query_map([limit as i64], |r| {
@@ -665,10 +764,23 @@ impl Store {
         let clean_token = auth_token
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty());
-        self.conn.execute(
+        let current = self.get_sync_state()?;
+        // `last_synced_seq` is a sequence in the server's database, so it is only
+        // meaningful for the server it was earned on. Switching the URL starts a new
+        // sync relationship: pull from 0 and re-queue every local entity for bootstrap.
+        let url_changed = current.server_url.as_deref() != clean_url.as_deref();
+        let sql_tx = self.conn.unchecked_transaction()?;
+        sql_tx.execute(
             "UPDATE sync_state SET server_url = ?1, auth_token = ?2 WHERE id = 1",
             params![clean_url, clean_token],
         )?;
+        if url_changed {
+            sql_tx.execute("UPDATE sync_state SET last_synced_seq = 0 WHERE id = 1", [])?;
+        }
+        sql_tx.commit()?;
+        if url_changed {
+            self.queue_all_for_bootstrap()?;
+        }
         self.get_sync_state()
     }
 
@@ -949,6 +1061,18 @@ pub(crate) fn row_to_category(r: &rusqlite::Row<'_>) -> rusqlite::Result<Categor
         updated_at: r.get(6)?,
         deleted_at: r.get(7)?,
     })
+}
+
+fn load_transfer_pair_tx(tx: &SqlTx<'_>, group_id: &str) -> Result<Vec<Transaction>, StoreError> {
+    let mut stmt = tx.prepare(
+        "SELECT id, account_id, category_id, type, amount_minor, occurred_at, note, tags,
+                transfer_group_id, status, origin, updated_at, deleted_at
+         FROM transactions WHERE transfer_group_id = ?1 ORDER BY id",
+    )?;
+    let rows = stmt
+        .query_map([group_id], row_to_transaction)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
 }
 
 pub(crate) fn row_to_transaction(r: &rusqlite::Row<'_>) -> rusqlite::Result<Transaction> {

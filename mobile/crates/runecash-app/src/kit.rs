@@ -1,6 +1,6 @@
 //! Reusable Rune UI kit primitives built strictly from `theme.rs` tokens.
 
-use rune::{Color, El, TextEdit, col, el, row, text, text_input};
+use rune::{Color, El, TextEdit, Tx, col, el, row, text, text_input};
 
 use crate::theme::{ThemePalette, control, radius, space, type_scale};
 
@@ -103,6 +103,33 @@ pub fn secondary_button<S: 'static>(
     label: impl Into<String>,
     p: &ThemePalette,
     on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    let label_str = label.into();
+    row()
+        .key(key.into())
+        .role("button")
+        .label(label_str.clone())
+        .h(control::HEIGHT)
+        .px(space::MD)
+        .radius(radius::MD)
+        .fill(p.bg_elevated)
+        .border(1.0, p.border_subtle)
+        .center()
+        .on_press(on_press)
+        .child(
+            text(label_str)
+                .font(type_scale::LABEL)
+                .color(p.text_primary),
+        )
+}
+
+/// `secondary_button` whose handler also receives `&mut Tx`, for actions that must
+/// request platform services (file pickers, dialogs) instead of only mutating state.
+pub fn secondary_button_with_tx<S: 'static>(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    p: &ThemePalette,
+    on_press: impl Fn(&mut S, &mut Tx) + 'static,
 ) -> El {
     let label_str = label.into();
     row()

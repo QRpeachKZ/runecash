@@ -96,6 +96,9 @@ pub struct AppState {
     pub quick_tags: TextEdit,
     pub quick_is_draft: bool,
     pub quick_occurred_at: String,
+    /// True only when the user explicitly picked a date/time. When false, saves use the
+    /// current time so an app left open across midnight never back-dates new entries.
+    pub quick_date_overridden: bool,
     pub autofill: Option<AutofillSuggestion>,
     pub cat_picker_open: bool,
     pub cat_picker_search: TextEdit,
@@ -224,6 +227,7 @@ impl AppState {
             quick_tags: TextEdit::new(""),
             quick_is_draft: false,
             quick_occurred_at: now,
+            quick_date_overridden: false,
             autofill: None,
             cat_picker_open: false,
             cat_picker_search: TextEdit::new(""),
@@ -361,6 +365,8 @@ impl AppState {
         self.active_account_idx = ((cur + delta).rem_euclid(len as isize)) as usize;
         if len > 1 && self.transfer_dest_idx == self.active_account_idx {
             self.transfer_dest_idx = (self.active_account_idx + 1) % len;
+            // A different destination currency invalidates any typed destination amount.
+            self.transfer_dest_amount.clear();
         }
         self.refresh_autofill();
     }
@@ -375,6 +381,7 @@ impl AppState {
             next = (next + 1) % len;
         }
         self.transfer_dest_idx = next;
+        self.transfer_dest_amount.clear();
     }
 
     pub fn calc_press(&mut self, key: &str) {
@@ -532,7 +539,7 @@ impl AppState {
             TransactionStatus::Confirmed
         };
         let now = now_utc_rfc3339_ms();
-        let occurred_at = self.quick_occurred_at.clone();
+        let occurred_at = self.effective_occurred_at();
 
         match self.entry_mode {
             QuickEntryMode::Expense | QuickEntryMode::Income => {
@@ -576,9 +583,10 @@ impl AppState {
                     self.set_toast("Need at least 2 active accounts for transfer", true);
                     return;
                 };
-                let dest_minor = if dest_acc.currency == src_acc.currency
-                    && self.transfer_dest_amount.text.trim().is_empty()
-                {
+                // Same-currency transfers always move the debit amount: the destination
+                // field is hidden for them, so stale text from an earlier cross-currency
+                // selection must never be saved invisibly.
+                let dest_minor = if dest_acc.currency == src_acc.currency {
                     amount_minor
                 } else {
                     match parse_minor(&self.transfer_dest_amount.text) {
@@ -645,12 +653,24 @@ impl AppState {
         self.note_open = false;
         self.quick_is_draft = false;
         self.quick_occurred_at = now_utc_rfc3339_ms();
+        self.quick_date_overridden = false;
         self.autofill = None;
+    }
+
+    /// Timestamp a new quick-add entry actually saves: the explicit override when the user
+    /// picked a date, otherwise the current time (never a stale launch/reset timestamp).
+    pub fn effective_occurred_at(&self) -> String {
+        if self.quick_date_overridden {
+            self.quick_occurred_at.clone()
+        } else {
+            now_utc_rfc3339_ms()
+        }
     }
 
     pub fn shift_quick_date(&mut self, delta_ms: i64) {
         if let Ok(next) = shift_timestamp_ms(&self.quick_occurred_at, delta_ms) {
             self.quick_occurred_at = next;
+            self.quick_date_overridden = true;
         }
     }
 
@@ -719,6 +739,7 @@ impl AppState {
         let note_text = modal.note_edit.text.trim().to_string();
         let new_status = modal.status;
         if let Ok(Some(mut tx)) = self.store.get_transaction(&tx_id) {
+            let status_changed = tx.status != new_status;
             tx.amount_minor = amount_minor;
             tx.note = if note_text.is_empty() {
                 None
@@ -727,7 +748,14 @@ impl AppState {
             };
             tx.status = new_status;
             tx.updated_at = now_utc_rfc3339_ms();
-            match self.store.upsert_transaction(&tx) {
+            // Transfer legs share their status: confirming or re-drafting one leg must
+            // update its sibling atomically or the two account balances diverge.
+            let result = if tx.transfer_group_id.is_some() {
+                self.store.update_transfer_leg(&tx, status_changed)
+            } else {
+                self.store.upsert_transaction(&tx)
+            };
+            match result {
                 Ok(()) => {
                     self.edit_modal = None;
                     self.reload_all();
@@ -751,10 +779,23 @@ impl AppState {
             return;
         }
         let tx_id = modal.tx_id.clone();
-        match self
-            .store
-            .soft_delete_transaction(&tx_id, now_utc_rfc3339_ms())
-        {
+        let now = now_utc_rfc3339_ms();
+        // Deleting one leg of a transfer deletes both, in one transaction, so no
+        // half-deleted transfer is left counting against a single account.
+        let result = match self.store.get_transaction(&tx_id) {
+            Ok(Some(tx)) => match tx.transfer_group_id.clone() {
+                Some(group_id) => self
+                    .store
+                    .soft_delete_transfer_group(&group_id, now)
+                    .map(|_| ()),
+                None => self.store.soft_delete_transaction(&tx_id, now).map(|_| ()),
+            },
+            Ok(None) => Err(runecash_store::StoreError::NotFound(format!(
+                "Transaction '{tx_id}'"
+            ))),
+            Err(e) => Err(e),
+        };
+        match result {
             Ok(_) => {
                 self.edit_modal = None;
                 self.reload_all();
@@ -944,17 +985,39 @@ impl AppState {
         }
     }
 
+    fn snapshot_json(&self) -> Result<String, runecash_store::StoreError> {
+        self.store
+            .export_snapshot_v1(true)
+            .and_then(|s| s.to_canonical_json_pretty().map_err(Into::into))
+    }
+
+    fn import_snapshot_json(&mut self, raw: &str) {
+        let snap = match SnapshotV1::from_json_str(raw) {
+            Ok(s) => s,
+            Err(e) => {
+                self.set_toast(e.to_string(), true);
+                return;
+            }
+        };
+        match self.store.import_snapshot_v1(&snap) {
+            Ok(stats) => {
+                self.reload_all();
+                self.set_toast(
+                    format!("Imported: {} applied, {} noop", stats.applied, stats.noop),
+                    false,
+                );
+            }
+            Err(e) => self.set_toast(e.to_string(), true),
+        }
+    }
+
     pub fn export_snapshot(&mut self) {
         let path = self.snapshot_path_edit.text.trim().to_string();
         if path.is_empty() {
             self.set_toast("Snapshot path is empty", true);
             return;
         }
-        match self
-            .store
-            .export_snapshot_v1(true)
-            .and_then(|s| s.to_canonical_json_pretty().map_err(Into::into))
-        {
+        match self.snapshot_json() {
             Ok(json) => match std::fs::write(&path, json) {
                 Ok(()) => self.set_toast(format!("Exported snapshot to {path}"), false),
                 Err(e) => self.set_toast(format!("Write failed: {e}"), true),
@@ -972,22 +1035,32 @@ impl AppState {
                 return;
             }
         };
-        let snap = match SnapshotV1::from_json_str(&raw) {
-            Ok(s) => s,
-            Err(e) => {
-                self.set_toast(e.to_string(), true);
-                return;
-            }
-        };
-        match self.store.import_snapshot_v1(&snap) {
-            Ok(stats) => {
-                self.reload_all();
-                self.set_toast(
-                    format!("Imported: {} applied, {} noop", stats.applied, stats.noop),
-                    false,
-                );
-            }
+        self.import_snapshot_json(&raw);
+    }
+
+    /// Android export through the Storage Access Framework: the user picks a destination
+    /// document and Rune streams the snapshot into it via `ContentResolver`.
+    #[cfg(target_os = "android")]
+    pub fn export_snapshot_to_handle(&mut self, handle: rune::FileHandle) {
+        let name = handle.name().to_string();
+        match self.snapshot_json() {
+            Ok(json) => match handle.write_bytes(json.as_bytes()) {
+                Ok(()) => self.set_toast(format!("Exported snapshot to {name}"), false),
+                Err(e) => self.set_toast(format!("Write failed: {e}"), true),
+            },
             Err(e) => self.set_toast(e.to_string(), true),
+        }
+    }
+
+    /// Android import through the Storage Access Framework (ACTION_OPEN_DOCUMENT).
+    #[cfg(target_os = "android")]
+    pub fn import_snapshot_from_handle(&mut self, handle: rune::FileHandle) {
+        match handle.read_bytes() {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(raw) => self.import_snapshot_json(&raw),
+                Err(e) => self.set_toast(format!("Read failed: {e}"), true),
+            },
+            Err(e) => self.set_toast(format!("Read failed: {e}"), true),
         }
     }
 

@@ -1,7 +1,11 @@
 use rune::{El, ScrollSpec, col, row, text, text_input};
+#[cfg(target_os = "android")]
+use rune::{FileDialogOptions, Tx};
 use runecash_domain::CategoryKind;
 
 use crate::i18n::{Copy, Language};
+#[cfg(target_os = "android")]
+use crate::kit::secondary_button_with_tx;
 use crate::kit::{
     badge, card, labeled_input, pill_chip, primary_button, screen_title, secondary_button,
     section_heading, segmented_item, small_button,
@@ -86,6 +90,7 @@ pub fn view(s: &AppState, p: &ThemePalette, t: &Copy) -> El {
     let sync_card = build_sync_card(s, p, t);
 
     // 3. Local-First Snapshot Export & Import
+    #[cfg(not(target_os = "android"))]
     let snapshot_card = card(p)
         .key("settings-snapshot-card")
         .child(section_heading(t.data_section, p))
@@ -97,29 +102,15 @@ pub fn view(s: &AppState, p: &ThemePalette, t: &Copy) -> El {
             p,
             |s: &mut AppState| &mut s.snapshot_path_edit,
         ))
-        .child(
-            row()
-                .w_full()
-                .gap(space::SM)
-                .child(
-                    secondary_button(
-                        "snapshot-export-btn",
-                        t.export_snapshot,
-                        p,
-                        |s: &mut AppState| s.export_snapshot(),
-                    )
-                    .grow(1.0),
-                )
-                .child(
-                    secondary_button(
-                        "snapshot-import-btn",
-                        t.import_snapshot,
-                        p,
-                        |s: &mut AppState| s.import_snapshot(),
-                    )
-                    .grow(1.0),
-                ),
-        );
+        .child(snapshot_buttons_path(p, t));
+
+    // On Android there is no arbitrary filesystem path to type: export and import go
+    // through the Storage Access Framework document picker instead.
+    #[cfg(target_os = "android")]
+    let snapshot_card = card(p)
+        .key("settings-snapshot-card")
+        .child(section_heading(t.data_section, p))
+        .child(snapshot_buttons_saf(p, t));
 
     // 4. 2-Level Category Tree Editor
     let cat_card = build_category_editor_card(s, p, t);
@@ -144,6 +135,79 @@ pub fn view(s: &AppState, p: &ThemePalette, t: &Copy) -> El {
                 .grow(1.0)
                 .shrink()
                 .min_h(0.0),
+        )
+}
+
+#[cfg(not(target_os = "android"))]
+fn snapshot_buttons_path(p: &ThemePalette, t: &Copy) -> El {
+    row()
+        .w_full()
+        .gap(space::SM)
+        .child(
+            secondary_button(
+                "snapshot-export-btn",
+                t.export_snapshot,
+                p,
+                |s: &mut AppState| s.export_snapshot(),
+            )
+            .grow(1.0),
+        )
+        .child(
+            secondary_button(
+                "snapshot-import-btn",
+                t.import_snapshot,
+                p,
+                |s: &mut AppState| s.import_snapshot(),
+            )
+            .grow(1.0),
+        )
+}
+
+#[cfg(target_os = "android")]
+fn snapshot_buttons_saf(p: &ThemePalette, t: &Copy) -> El {
+    row()
+        .w_full()
+        .gap(space::SM)
+        .child(
+            secondary_button_with_tx(
+                "snapshot-export-btn",
+                t.export_snapshot,
+                p,
+                |_s: &mut AppState, tx: &mut Tx| {
+                    let options = FileDialogOptions {
+                        title: t.export_snapshot.to_string(),
+                        file_name: Some("runecash_snapshot.json".to_string()),
+                        ..Default::default()
+                    }
+                    .filter("JSON", &["json"]);
+                    tx.pick_save_file(options, |s: &mut AppState, result, _tx| match result {
+                        Ok(Some(handle)) => s.export_snapshot_to_handle(handle),
+                        Ok(None) => {}
+                        Err(e) => s.set_toast(format!("Export failed: {e}"), true),
+                    });
+                },
+            )
+            .grow(1.0),
+        )
+        .child(
+            secondary_button_with_tx(
+                "snapshot-import-btn",
+                t.import_snapshot,
+                p,
+                |_s: &mut AppState, tx: &mut Tx| {
+                    let options = FileDialogOptions {
+                        title: t.import_snapshot.to_string(),
+                        ..Default::default()
+                    }
+                    .filter("JSON", &["json"]);
+                    tx.pick_file(options, |s: &mut AppState, result, _tx| match result {
+                        Ok(Some(handle)) => s.import_snapshot_from_handle(handle),
+                        Ok(None) => {}
+                        Err(e) => s.set_toast(format!("Import failed: {e}"), true),
+                    });
+                },
+            )
+            .grow(1.0),
         )
 }
 
@@ -190,6 +254,8 @@ fn build_sync_card(s: &AppState, p: &ThemePalette, t: &Copy) -> El {
                         t.clock_skew_warning,
                         s.sync_state.last_clock_skew_ms / 1000
                     ))
+                    .w_full()
+                    .wrap()
                     .font(type_scale::BODY_STRONG)
                     .color(p.accent_draft),
                 ),

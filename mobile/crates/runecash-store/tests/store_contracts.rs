@@ -189,3 +189,216 @@ fn store_outbox_local_rev_guards_inflight_modifications() {
     assert_eq!(removed2, 1);
     assert_eq!(store.outbox_count().unwrap(), 0);
 }
+
+fn test_account(id: &str, name: &str, currency: &str, opening: i64) -> Account {
+    Account {
+        id: id.to_string(),
+        name: name.to_string(),
+        currency: currency.to_string(),
+        opening_balance_minor: opening,
+        opening_balance_at: "2026-12-01T00:00:00.000Z".to_string(),
+        archived_at: None,
+        updated_at: "2026-12-19T08:00:00.000Z".to_string(),
+        deleted_at: None,
+    }
+}
+
+fn transfer_leg(
+    id: &str,
+    account_id: &str,
+    group: &str,
+    tx_type: TransactionType,
+    amount: i64,
+) -> Transaction {
+    Transaction {
+        id: id.to_string(),
+        account_id: account_id.to_string(),
+        category_id: None,
+        tx_type,
+        amount_minor: amount,
+        occurred_at: "2026-12-19T09:00:00.000Z".to_string(),
+        note: None,
+        tags: Vec::new(),
+        transfer_group_id: Some(group.to_string()),
+        status: TransactionStatus::Draft,
+        origin: "mobile".to_string(),
+        updated_at: "2026-12-19T09:00:00.000Z".to_string(),
+        deleted_at: None,
+    }
+}
+
+#[test]
+fn store_transfer_group_status_and_delete_update_both_legs() {
+    let store = Store::open_in_memory().unwrap();
+    let acc_a = test_account("019b3500-0000-7000-8000-000000002801", "A", "RUB", 100_000);
+    let acc_b = test_account("019b3500-0000-7000-8000-000000002802", "B", "RUB", 50_000);
+    store.upsert_account(&acc_a).unwrap();
+    store.upsert_account(&acc_b).unwrap();
+
+    let group = "019b3500-0000-7000-8000-000000002803".to_string();
+    let out_leg = transfer_leg(
+        "019b3500-0000-7000-8000-000000002804",
+        &acc_a.id,
+        &group,
+        TransactionType::TransferOut,
+        5_000,
+    );
+    let in_leg = transfer_leg(
+        "019b3500-0000-7000-8000-000000002805",
+        &acc_b.id,
+        &group,
+        TransactionType::TransferIn,
+        5_000,
+    );
+    store.create_transfer(&out_leg, &in_leg).unwrap();
+
+    // Confirming one leg must confirm the sibling in the same transaction.
+    let mut edited = out_leg.clone();
+    edited.status = TransactionStatus::Confirmed;
+    edited.updated_at = "2026-12-19T10:00:00.000Z".to_string();
+    store.update_transfer_leg(&edited, true).unwrap();
+    let sibling = store.get_transaction(&in_leg.id).unwrap().unwrap();
+    assert_eq!(sibling.status, TransactionStatus::Confirmed);
+    assert_eq!(sibling.updated_at, edited.updated_at);
+
+    let balances = store.account_balances(true).unwrap();
+    let bal_a = balances.iter().find(|b| b.account.id == acc_a.id).unwrap();
+    let bal_b = balances.iter().find(|b| b.account.id == acc_b.id).unwrap();
+    assert_eq!(bal_a.confirmed_balance_minor, 95_000);
+    assert_eq!(bal_b.confirmed_balance_minor, 55_000);
+
+    // Deleting the group tombstones BOTH legs and requeues both for sync.
+    let deleted = store
+        .soft_delete_transfer_group(&group, "2026-12-19T11:00:00.000Z".to_string())
+        .unwrap();
+    assert_eq!(deleted, 2);
+    assert!(
+        store
+            .get_transaction(&out_leg.id)
+            .unwrap()
+            .unwrap()
+            .deleted_at
+            .is_some()
+    );
+    assert!(
+        store
+            .get_transaction(&in_leg.id)
+            .unwrap()
+            .unwrap()
+            .deleted_at
+            .is_some()
+    );
+    assert!(
+        store
+            .outbox_local_rev(SyncEntityType::Transaction, &out_leg.id)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .outbox_local_rev(SyncEntityType::Transaction, &in_leg.id)
+            .unwrap()
+            .is_some()
+    );
+
+    let balances = store.account_balances(true).unwrap();
+    let bal_a = balances.iter().find(|b| b.account.id == acc_a.id).unwrap();
+    let bal_b = balances.iter().find(|b| b.account.id == acc_b.id).unwrap();
+    assert_eq!(bal_a.confirmed_balance_minor, 100_000);
+    assert_eq!(bal_b.confirmed_balance_minor, 50_000);
+}
+
+#[test]
+fn store_outbox_batch_defers_child_category_until_parent_acked() {
+    let store = Store::open_in_memory().unwrap();
+    // Root has a NEWER queued timestamp than its child (typical for imports that
+    // preserve original updated_at values): naive ORDER BY ... LIMIT would pick the
+    // child first and the server would reject it with no automatic retry.
+    let root = Category {
+        id: "019b3500-0000-7000-8000-000000002901".to_string(),
+        parent_id: None,
+        name: "Root".to_string(),
+        kind: CategoryKind::Expense,
+        color: None,
+        icon: None,
+        updated_at: "2026-12-19T10:00:00.000Z".to_string(),
+        deleted_at: None,
+    };
+    let child = Category {
+        id: "019b3500-0000-7000-8000-000000002902".to_string(),
+        parent_id: Some(root.id.clone()),
+        name: "Child".to_string(),
+        kind: CategoryKind::Expense,
+        color: None,
+        icon: None,
+        updated_at: "2026-12-19T09:00:00.000Z".to_string(),
+        deleted_at: None,
+    };
+    store.upsert_category(&root).unwrap();
+    store.upsert_category(&child).unwrap();
+
+    let batch = store.pending_outbox_batch(1).unwrap();
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].entity_id, root.id, "parent must be selected first");
+
+    store
+        .finish_push_batch(
+            &[(
+                SyncEntityType::Category,
+                root.id.clone(),
+                batch[0].local_rev,
+            )],
+            &[],
+        )
+        .unwrap();
+
+    let batch2 = store.pending_outbox_batch(1).unwrap();
+    assert_eq!(batch2.len(), 1);
+    assert_eq!(
+        batch2[0].entity_id, child.id,
+        "child becomes eligible once the parent is acked"
+    );
+}
+
+#[test]
+fn store_sync_cursor_resets_when_server_url_changes() {
+    let store = Store::open_in_memory().unwrap();
+    let acc = test_account("019b3500-0000-7000-8000-000000002a01", "A", "RUB", 1000);
+    store.upsert_account(&acc).unwrap();
+    store
+        .update_sync_config(
+            Some("https://a.example.com"),
+            Some("token-a"),
+            Some("pixel-9-test"),
+        )
+        .unwrap();
+
+    // Earn a cursor on server A and drain the outbox (fully synced state).
+    store.apply_pulled_changes(&[], 42).unwrap();
+    let batch = store.pending_outbox_batch(500).unwrap();
+    let acked: Vec<(SyncEntityType, String, i64)> = batch
+        .iter()
+        .map(|e| (e.entity_type, e.entity_id.clone(), e.local_rev))
+        .collect();
+    store.finish_push_batch(&acked, &[]).unwrap();
+    assert_eq!(store.outbox_count().unwrap(), 0);
+    assert_eq!(store.get_sync_state().unwrap().last_synced_seq, 42);
+
+    // Switching servers must reset the cursor and re-queue local state for bootstrap,
+    // otherwise the new server's lower sequences would never be pulled.
+    let st = store
+        .update_sync_config(Some("https://b.example.com"), Some("token-b"), None)
+        .unwrap();
+    assert_eq!(st.last_synced_seq, 0);
+    assert!(
+        store.outbox_count().unwrap() > 0,
+        "local entities must be re-queued for the new server"
+    );
+
+    // Re-saving the SAME url (e.g. token rotation) must not reset the cursor.
+    store.apply_pulled_changes(&[], 7).unwrap();
+    let st2 = store
+        .update_sync_config(Some("https://b.example.com"), Some("token-b2"), None)
+        .unwrap();
+    assert_eq!(st2.last_synced_seq, 7);
+}

@@ -1,0 +1,171 @@
+use runecash_app::state::{AppState, QuickEntryMode};
+use runecash_domain::{Account, Transaction, TransactionType, new_uuidv7};
+use runecash_store::TransactionFilter;
+
+fn make_account(id: &str, name: &str, currency: &str, opening: i64) -> Account {
+    Account {
+        id: id.to_string(),
+        name: name.to_string(),
+        currency: currency.to_string(),
+        opening_balance_minor: opening,
+        opening_balance_at: "2026-12-01T00:00:00.000Z".to_string(),
+        archived_at: None,
+        updated_at: "2026-12-19T08:00:00.000Z".to_string(),
+        deleted_at: None,
+    }
+}
+
+fn all_txs(state: &AppState) -> Vec<Transaction> {
+    state
+        .store
+        .list_transactions(&TransactionFilter {
+            limit: Some(500),
+            ..Default::default()
+        })
+        .unwrap()
+}
+
+fn new_txs(state: &AppState, before: &[String]) -> Vec<Transaction> {
+    all_txs(state)
+        .into_iter()
+        .filter(|t| !before.iter().any(|id| id == &t.id))
+        .collect()
+}
+
+fn tx_ids(state: &AppState) -> Vec<String> {
+    all_txs(state).into_iter().map(|t| t.id).collect()
+}
+
+fn active_pos(state: &AppState, account_id: &str) -> usize {
+    state
+        .active_accounts()
+        .iter()
+        .position(|b| b.account.id == account_id)
+        .expect("account is active")
+}
+
+#[test]
+fn quick_add_transfer_amount_and_date_regressions() {
+    let db_path = std::env::temp_dir().join(format!("runecash-app-state-{}.db", new_uuidv7()));
+    // SAFETY: this test binary runs exactly one test function, so no other thread can
+    // observe these variables while they are being mutated.
+    unsafe {
+        std::env::set_var("RUNECASH_DB_PATH", &db_path);
+        std::env::set_var("RUNECASH_NO_SEED", "1");
+        std::env::remove_var("RUNECASH_START_SCREEN");
+        std::env::remove_var("RUNECASH_SNAPSHOT_PATH");
+    }
+    let mut state = AppState::initialize(None);
+
+    let rub_a = make_account(
+        "019b3500-0000-7000-8000-000000004001",
+        "RUB A",
+        "RUB",
+        100_000,
+    );
+    let rub_b = make_account("019b3500-0000-7000-8000-000000004002", "RUB B", "RUB", 0);
+    let usd_c = make_account("019b3500-0000-7000-8000-000000004003", "USD C", "USD", 0);
+    for acc in [&rub_a, &rub_b, &usd_c] {
+        state.store.upsert_account(acc).unwrap();
+    }
+    state.reload_all();
+
+    // --- Cross-currency transfer still honours the explicit destination amount. ---
+    state.entry_mode = QuickEntryMode::Transfer;
+    state.active_account_idx = active_pos(&state, &rub_a.id);
+    state.transfer_dest_idx = active_pos(&state, &usd_c.id);
+    state.calc_expr = "950".to_string();
+    state.transfer_dest_amount.text = "10".to_string();
+    let before = tx_ids(&state);
+    state.submit_quick_add();
+    let created = new_txs(&state, &before);
+    assert_eq!(created.len(), 2, "cross-currency transfer creates two legs");
+    let out_leg = created
+        .iter()
+        .find(|t| t.tx_type == TransactionType::TransferOut)
+        .unwrap();
+    let in_leg = created
+        .iter()
+        .find(|t| t.tx_type == TransactionType::TransferIn)
+        .unwrap();
+    assert_eq!(out_leg.amount_minor, 95_000);
+    assert_eq!(in_leg.amount_minor, 1_000);
+    assert_eq!(in_leg.account_id, usd_c.id);
+
+    // --- Same-currency transfer ignores stale hidden destination text. ---
+    // The destination field is hidden for same-currency transfers; a value left over
+    // from an earlier cross-currency selection must never be saved invisibly.
+    state.entry_mode = QuickEntryMode::Transfer;
+    state.active_account_idx = active_pos(&state, &rub_a.id);
+    state.transfer_dest_idx = active_pos(&state, &rub_b.id);
+    state.calc_expr = "700".to_string();
+    state.transfer_dest_amount.text = "10".to_string();
+    let before = tx_ids(&state);
+    state.submit_quick_add();
+    let created = new_txs(&state, &before);
+    assert_eq!(created.len(), 2, "same-currency transfer creates two legs");
+    let out_leg = created
+        .iter()
+        .find(|t| t.tx_type == TransactionType::TransferOut)
+        .unwrap();
+    let in_leg = created
+        .iter()
+        .find(|t| t.tx_type == TransactionType::TransferIn)
+        .unwrap();
+    assert_eq!(out_leg.amount_minor, 70_000);
+    assert_eq!(
+        in_leg.amount_minor, 70_000,
+        "same-currency credit must equal the debit, not a hidden stale value"
+    );
+    assert_eq!(in_leg.account_id, rub_b.id);
+    assert_eq!(out_leg.transfer_group_id, in_leg.transfer_group_id);
+
+    // --- Untouched date always saves "now", never a stale launch timestamp. ---
+    state.entry_mode = QuickEntryMode::Expense;
+    state.active_account_idx = active_pos(&state, &rub_a.id);
+    state.quick_occurred_at = "2020-01-01T00:00:00.000Z".to_string();
+    state.quick_date_overridden = false;
+    assert!(
+        !state.effective_occurred_at().starts_with("2020-01-01"),
+        "without an explicit override the effective date must be the current time"
+    );
+    state.calc_expr = "5".to_string();
+    let before = tx_ids(&state);
+    state.submit_quick_add();
+    let created = new_txs(&state, &before);
+    assert_eq!(created.len(), 1);
+    assert!(
+        !created[0].occurred_at.starts_with("2020-01-01"),
+        "entry saved with a stale untouched date: {}",
+        created[0].occurred_at
+    );
+
+    // --- An explicit override is honoured, then cleared after saving. ---
+    state.quick_occurred_at = "2026-12-01T10:00:00.000Z".to_string();
+    state.quick_date_overridden = true;
+    assert_eq!(state.effective_occurred_at(), "2026-12-01T10:00:00.000Z");
+    state.calc_expr = "6".to_string();
+    let before = tx_ids(&state);
+    state.submit_quick_add();
+    let created = new_txs(&state, &before);
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0].occurred_at, "2026-12-01T10:00:00.000Z");
+    assert!(
+        !state.quick_date_overridden,
+        "override resets after a successful save"
+    );
+
+    // --- Shifting the date marks the override explicitly. ---
+    state.shift_quick_date(86_400_000);
+    assert!(state.quick_date_overridden);
+
+    // SAFETY: same single-threaded reasoning as above; restore the process env.
+    unsafe {
+        std::env::remove_var("RUNECASH_DB_PATH");
+        std::env::remove_var("RUNECASH_NO_SEED");
+    }
+    drop(state);
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+}

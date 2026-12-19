@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use runecash_domain::{
     DomainError, HealthResponse, SyncEntityPayload, SyncEntityType, SyncErrorEnvelope,
-    SyncPullResponse, SyncPushRequest, SyncPushResponse, SyncPushResultStatus, evaluate_clock_skew,
-    now_utc_ms, now_utc_rfc3339_ms, validate_device_id,
+    SyncPullChange, SyncPullResponse, SyncPushRequest, SyncPushResponse, SyncPushResultStatus,
+    evaluate_clock_skew, now_utc_ms, now_utc_rfc3339_ms, validate_device_id,
 };
 use runecash_store::{Store, StoreError};
 use serde::{Deserialize, Serialize};
@@ -101,6 +101,11 @@ pub struct PushSummary {
     pub superseded: usize,
     pub rejected: usize,
     pub last_server_time: Option<String>,
+    /// Lowest `server_seq` among `superseded` results whose outbox row was actually
+    /// removed (no newer in-flight local edit). The next pull restarts from
+    /// `min_superseded_seq - 1` so the winning server row overwrites the stale local one.
+    #[serde(default)]
+    pub min_superseded_seq: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +167,22 @@ pub fn validate_server_url(server_url: &str) -> Result<String, SyncError> {
             "unsupported server_url scheme '{scheme}'; use https"
         ))),
     }
+}
+
+/// Validates a new server URL BEFORE persisting sync configuration, so a rejected
+/// address never replaces a working one in `sync_state` (CLI `--url`, settings forms).
+pub fn update_sync_config_validated(
+    store: &Store,
+    server_url: Option<&str>,
+    auth_token: Option<&str>,
+    device_id: Option<&str>,
+) -> Result<runecash_store::SyncState, SyncError> {
+    if let Some(url) = server_url
+        && !url.trim().is_empty()
+    {
+        validate_server_url(url)?;
+    }
+    Ok(store.update_sync_config(server_url, auth_token, device_id)?)
 }
 
 impl SyncClient {
@@ -237,6 +258,7 @@ impl SyncClient {
 
             let mut acked = Vec::new();
             let mut rejected = Vec::new();
+            let mut superseded_candidates: Vec<(SyncEntityType, String, i64)> = Vec::new();
 
             for item in &push_resp.results {
                 let Some(&local_rev) = rev_map.get(&(item.entity_type, item.entity_id.clone()))
@@ -255,6 +277,13 @@ impl SyncClient {
                     SyncPushResultStatus::Superseded => {
                         summary.superseded += 1;
                         acked.push((item.entity_type, item.entity_id.clone(), local_rev));
+                        if let Some(seq) = item.server_seq {
+                            superseded_candidates.push((
+                                item.entity_type,
+                                item.entity_id.clone(),
+                                seq,
+                            ));
+                        }
                     }
                     SyncPushResultStatus::Rejected => {
                         summary.rejected += 1;
@@ -274,6 +303,19 @@ impl SyncClient {
             }
 
             let removed = store.finish_push_batch(&acked, &rejected)?;
+            // A superseded item only converges via re-pull when its outbox row was actually
+            // removed (local_rev matched). If the user edited the entity while the request
+            // was in flight, the row survives with a newer local_rev and Pull LWW must keep
+            // that newer local state instead of overwriting it with the server winner.
+            for (entity_type, entity_id, seq) in superseded_candidates {
+                if store.outbox_local_rev(entity_type, &entity_id)?.is_none() {
+                    summary.min_superseded_seq = Some(
+                        summary
+                            .min_superseded_seq
+                            .map_or(seq, |current| current.min(seq)),
+                    );
+                }
+            }
             // Prevent infinite loop if server returned zero actionable items for the batch.
             if removed == 0 && rejected.is_empty() {
                 break;
@@ -283,17 +325,32 @@ impl SyncClient {
         Ok(summary)
     }
 
-    /// Pulls all server changes with `server_seq > last_synced_seq` in paginated 500-item slices
-    /// and applies each page atomically in strict topological order.
+    /// Pulls all server changes with `server_seq > last_synced_seq` in paginated 500-item slices.
     pub fn pull_changes(&self, store: &Store) -> Result<PullSummary, SyncError> {
+        self.pull_changes_from(store, None)
+    }
+
+    /// Pages are buffered across the whole cycle and applied in ONE topological transaction
+    /// after the last page: a transaction whose account arrives on a later page (higher
+    /// `server_seq`) must not fail a foreign-key check on an earlier page and pin the cursor
+    /// forever. `last_synced_seq` advances only when every buffered change has committed.
+    /// `start_override` restarts the cycle from an earlier sequence (superseded-push repair);
+    /// the stored cursor never moves backwards.
+    pub fn pull_changes_from(
+        &self,
+        store: &Store,
+        start_override: Option<i64>,
+    ) -> Result<PullSummary, SyncError> {
         let state = store.get_sync_state()?;
-        let mut cursor = state.last_synced_seq.max(0);
+        let stored_cursor = state.last_synced_seq.max(0);
+        let mut cursor = start_override.map(|s| s.max(0)).unwrap_or(stored_cursor);
         let mut summary = PullSummary {
-            next_seq: cursor,
+            next_seq: stored_cursor,
             ..Default::default()
         };
+        let mut buffered: Vec<SyncPullChange> = Vec::new();
 
-        loop {
+        let final_next_seq = loop {
             let url = format!(
                 "{}/api/v1/sync/pull?since_seq={cursor}&limit={MAX_BATCH_ITEMS}",
                 self.config.server_url
@@ -320,16 +377,20 @@ impl SyncClient {
             summary.last_server_time = Some(pull_resp.server_time.clone());
 
             let next_seq = pull_resp.next_seq.max(cursor);
-            let stats = store.apply_pulled_changes(&pull_resp.changes, next_seq)?;
-            summary.applied += stats.applied;
-            summary.kept_local_dirty += stats.kept_local_dirty;
-            summary.next_seq = stats.next_seq;
+            let has_more = pull_resp.has_more;
+            let page_empty = pull_resp.changes.is_empty();
+            buffered.extend(pull_resp.changes);
 
-            if !pull_resp.has_more || pull_resp.changes.is_empty() || next_seq <= cursor {
-                break;
+            if !has_more || page_empty || next_seq <= cursor {
+                break next_seq;
             }
             cursor = next_seq;
-        }
+        };
+
+        let stats = store.apply_pulled_changes(&buffered, final_next_seq.max(stored_cursor))?;
+        summary.applied += stats.applied;
+        summary.kept_local_dirty += stats.kept_local_dirty;
+        summary.next_seq = stats.next_seq;
 
         Ok(summary)
     }
@@ -353,7 +414,16 @@ impl SyncClient {
             }
         };
 
-        let pull = match self.pull_changes(store) {
+        // When a push lost LWW to a server row at or below the stored cursor, a plain pull
+        // (server_seq > cursor) would never deliver the winner. Restart this cycle one
+        // sequence before the oldest such winner so the stale local row is overwritten.
+        let pull_start = match push.min_superseded_seq {
+            Some(seq) if seq <= store.get_sync_state()?.last_synced_seq.max(0) => {
+                Some(seq.saturating_sub(1))
+            }
+            _ => None,
+        };
+        let pull = match self.pull_changes_from(store, pull_start) {
             Ok(p) => p,
             Err(e) => {
                 let _ = store.record_sync_outcome(None, None, None, Some(&e.to_string()));

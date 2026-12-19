@@ -6,7 +6,7 @@ use runecash_domain::{
     SnapshotV1, Transaction, TransactionStatus, TransactionType, new_uuidv7, now_utc_rfc3339_ms,
 };
 use runecash_store::{Store, seed_starter_if_empty};
-use runecash_sync::{SyncClient, SyncClientConfig};
+use runecash_sync::{SyncClient, SyncClientConfig, update_sync_config_validated};
 
 fn main() {
     if let Err(err) = run() {
@@ -158,7 +158,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let bootstrap = cmd_args.iter().any(|a| a == "--bootstrap");
             if url.is_some() || token.is_some() || device_id.is_some() {
                 let current = store.get_sync_state()?;
-                store.update_sync_config(
+                // Validates --url BEFORE persisting: a rejected address must never
+                // replace a working server URL in sync_state.
+                update_sync_config_validated(
+                    &store,
                     url.as_deref().or(current.server_url.as_deref()),
                     token.as_deref().or(current.auth_token.as_deref()),
                     device_id.as_deref(),
