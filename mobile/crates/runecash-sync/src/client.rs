@@ -1,0 +1,382 @@
+use std::collections::HashMap;
+use std::fmt;
+use std::time::Duration;
+
+use runecash_domain::{
+    DomainError, HealthResponse, SyncEntityPayload, SyncEntityType, SyncErrorEnvelope,
+    SyncPullResponse, SyncPushRequest, SyncPushResponse, SyncPushResultStatus, evaluate_clock_skew,
+    now_utc_ms, now_utc_rfc3339_ms, validate_device_id,
+};
+use runecash_store::{Store, StoreError};
+use serde::{Deserialize, Serialize};
+
+pub const SYNC_PROTOCOL_VERSION: u32 = 1;
+pub const MAX_BATCH_ITEMS: usize = 500;
+
+#[derive(Debug)]
+pub enum SyncError {
+    NotConfigured,
+    InvalidConfig(String),
+    HttpStatus {
+        status: u16,
+        code: Option<String>,
+        message: String,
+    },
+    Transport(String),
+    Parse(String),
+    Store(StoreError),
+    Domain(DomainError),
+}
+
+impl fmt::Display for SyncError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotConfigured => write!(f, "Sync server URL or auth token is not configured"),
+            Self::InvalidConfig(m) => write!(f, "Invalid sync config: {m}"),
+            Self::HttpStatus {
+                status,
+                code,
+                message,
+            } => match code {
+                Some(c) => write!(f, "HTTP {status} [{c}]: {message}"),
+                None => write!(f, "HTTP {status}: {message}"),
+            },
+            Self::Transport(m) => write!(f, "Network error: {m}"),
+            Self::Parse(m) => write!(f, "Response parse error: {m}"),
+            Self::Store(e) => write!(f, "Store error: {e}"),
+            Self::Domain(e) => write!(f, "Domain error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for SyncError {}
+
+impl From<StoreError> for SyncError {
+    fn from(value: StoreError) -> Self {
+        Self::Store(value)
+    }
+}
+
+impl From<DomainError> for SyncError {
+    fn from(value: DomainError) -> Self {
+        Self::Domain(value)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SyncClientConfig {
+    pub server_url: String,
+    pub auth_token: String,
+    pub device_id: String,
+    pub timeout: Duration,
+}
+
+impl SyncClientConfig {
+    pub fn from_store(store: &Store) -> Result<Self, SyncError> {
+        let state = store.get_sync_state()?;
+        let server_url = state
+            .server_url
+            .filter(|u| !u.trim().is_empty())
+            .ok_or(SyncError::NotConfigured)?;
+        let auth_token = state
+            .auth_token
+            .filter(|t| !t.trim().is_empty())
+            .ok_or(SyncError::NotConfigured)?;
+        validate_device_id(&state.device_id)?;
+        Ok(Self {
+            server_url: server_url.trim_end_matches('/').to_string(),
+            auth_token,
+            device_id: state.device_id,
+            timeout: Duration::from_secs(20),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushSummary {
+    pub batches: usize,
+    pub applied: usize,
+    pub noop: usize,
+    pub superseded: usize,
+    pub rejected: usize,
+    pub last_server_time: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullSummary {
+    pub pages: usize,
+    pub received: usize,
+    pub applied: usize,
+    pub kept_local_dirty: usize,
+    pub next_seq: i64,
+    pub last_server_time: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncCycleReport {
+    pub push: PushSummary,
+    pub pull: PullSummary,
+    pub clock_skew_ms: u64,
+    pub clock_skew_warning: bool,
+    pub synced_at: String,
+}
+
+pub struct SyncClient {
+    config: SyncClientConfig,
+    agent: ureq::Agent,
+}
+
+impl SyncClient {
+    pub fn new(config: SyncClientConfig) -> Result<Self, SyncError> {
+        if config.server_url.trim().is_empty() {
+            return Err(SyncError::InvalidConfig(
+                "server_url cannot be empty".into(),
+            ));
+        }
+        validate_device_id(&config.device_id)?;
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(config.timeout)
+            .timeout_read(config.timeout)
+            .timeout_write(config.timeout)
+            .build();
+        Ok(Self { config, agent })
+    }
+
+    pub fn health(&self) -> Result<HealthResponse, SyncError> {
+        let url = format!("{}/api/v1/health", self.config.server_url);
+        let resp = self.agent.get(&url).call().map_err(map_ureq_error)?;
+        let body = resp
+            .into_string()
+            .map_err(|e| SyncError::Transport(e.to_string()))?;
+        serde_json::from_str::<HealthResponse>(&body)
+            .map_err(|e| SyncError::Parse(format!("health JSON: {e}")))
+    }
+
+    /// Pushes all pending non-rejected outbox entries in batches of up to 500 items.
+    /// Removes acknowledged items ONLY when `local_rev` matches; marks rejected items with error metadata.
+    pub fn push_outbox(&self, store: &Store) -> Result<PushSummary, SyncError> {
+        let mut summary = PushSummary::default();
+        let url = format!("{}/api/v1/sync/push", self.config.server_url);
+
+        loop {
+            let batch = store.pending_outbox_batch(MAX_BATCH_ITEMS)?;
+            if batch.is_empty() {
+                break;
+            }
+
+            let mut rev_map: HashMap<(SyncEntityType, String), i64> =
+                HashMap::with_capacity(batch.len());
+            let mut items: Vec<SyncEntityPayload> = Vec::with_capacity(batch.len());
+            for entry in batch {
+                rev_map.insert((entry.entity_type, entry.entity_id), entry.local_rev);
+                items.push(entry.payload);
+            }
+
+            let req_body = SyncPushRequest {
+                protocol_version: SYNC_PROTOCOL_VERSION,
+                items,
+            };
+
+            let resp = self
+                .agent
+                .post(&url)
+                .set(
+                    "Authorization",
+                    &format!("Bearer {}", self.config.auth_token),
+                )
+                .set("X-Device-Id", &self.config.device_id)
+                .set("Content-Type", "application/json")
+                .send_json(
+                    serde_json::to_value(&req_body).map_err(|e| SyncError::Parse(e.to_string()))?,
+                )
+                .map_err(map_ureq_error)?;
+
+            let body = resp
+                .into_string()
+                .map_err(|e| SyncError::Transport(e.to_string()))?;
+            let push_resp: SyncPushResponse = serde_json::from_str(&body)
+                .map_err(|e| SyncError::Parse(format!("push JSON: {e}")))?;
+
+            summary.batches += 1;
+            summary.last_server_time = Some(push_resp.server_time.clone());
+
+            let mut acked = Vec::new();
+            let mut rejected = Vec::new();
+
+            for item in &push_resp.results {
+                let Some(&local_rev) = rev_map.get(&(item.entity_type, item.entity_id.clone()))
+                else {
+                    continue;
+                };
+                match item.status {
+                    SyncPushResultStatus::Applied => {
+                        summary.applied += 1;
+                        acked.push((item.entity_type, item.entity_id.clone(), local_rev));
+                    }
+                    SyncPushResultStatus::Noop => {
+                        summary.noop += 1;
+                        acked.push((item.entity_type, item.entity_id.clone(), local_rev));
+                    }
+                    SyncPushResultStatus::Superseded => {
+                        summary.superseded += 1;
+                        acked.push((item.entity_type, item.entity_id.clone(), local_rev));
+                    }
+                    SyncPushResultStatus::Rejected => {
+                        summary.rejected += 1;
+                        let code = item
+                            .reason_code
+                            .clone()
+                            .unwrap_or_else(|| "rejected".to_string());
+                        rejected.push((
+                            item.entity_type,
+                            item.entity_id.clone(),
+                            local_rev,
+                            code,
+                            item.message.clone(),
+                        ));
+                    }
+                }
+            }
+
+            let removed = store.finish_push_batch(&acked, &rejected)?;
+            // Prevent infinite loop if server returned zero actionable items for the batch.
+            if removed == 0 && rejected.is_empty() {
+                break;
+            }
+        }
+
+        Ok(summary)
+    }
+
+    /// Pulls all server changes with `server_seq > last_synced_seq` in paginated 500-item slices
+    /// and applies each page atomically in strict topological order.
+    pub fn pull_changes(&self, store: &Store) -> Result<PullSummary, SyncError> {
+        let state = store.get_sync_state()?;
+        let mut cursor = state.last_synced_seq.max(0);
+        let mut summary = PullSummary {
+            next_seq: cursor,
+            ..Default::default()
+        };
+
+        loop {
+            let url = format!(
+                "{}/api/v1/sync/pull?since_seq={cursor}&limit={MAX_BATCH_ITEMS}",
+                self.config.server_url
+            );
+            let resp = self
+                .agent
+                .get(&url)
+                .set(
+                    "Authorization",
+                    &format!("Bearer {}", self.config.auth_token),
+                )
+                .set("X-Device-Id", &self.config.device_id)
+                .call()
+                .map_err(map_ureq_error)?;
+
+            let body = resp
+                .into_string()
+                .map_err(|e| SyncError::Transport(e.to_string()))?;
+            let pull_resp: SyncPullResponse = serde_json::from_str(&body)
+                .map_err(|e| SyncError::Parse(format!("pull JSON: {e}")))?;
+
+            summary.pages += 1;
+            summary.received += pull_resp.changes.len();
+            summary.last_server_time = Some(pull_resp.server_time.clone());
+
+            let next_seq = pull_resp.next_seq.max(cursor);
+            let stats = store.apply_pulled_changes(&pull_resp.changes, next_seq)?;
+            summary.applied += stats.applied;
+            summary.kept_local_dirty += stats.kept_local_dirty;
+            summary.next_seq = stats.next_seq;
+
+            if !pull_resp.has_more || pull_resp.changes.is_empty() || next_seq <= cursor {
+                break;
+            }
+            cursor = next_seq;
+        }
+
+        Ok(summary)
+    }
+
+    /// Executes a complete Push -> Pull sync cycle (with optional offline bootstrap queueing)
+    /// and updates `sync_state` including strict `> 60_000 ms` clock skew detection.
+    pub fn sync_now(&self, store: &Store, bootstrap: bool) -> Result<SyncCycleReport, SyncError> {
+        let sync_state = store.get_sync_state()?;
+        if bootstrap || sync_state.last_synced_seq == 0 {
+            // Queue local records on first connection so offline data merges cleanly via Push + Pull.
+            if bootstrap || store.outbox_count()? == 0 {
+                store.queue_all_for_bootstrap()?;
+            }
+        }
+
+        let push = match self.push_outbox(store) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = store.record_sync_outcome(None, None, None, Some(&e.to_string()));
+                return Err(e);
+            }
+        };
+
+        let pull = match self.pull_changes(store) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = store.record_sync_outcome(None, None, None, Some(&e.to_string()));
+                return Err(e);
+            }
+        };
+
+        let now_ms = now_utc_ms();
+        let synced_at = now_utc_rfc3339_ms();
+        let server_time = pull
+            .last_server_time
+            .as_deref()
+            .or(push.last_server_time.as_deref());
+
+        let (clock_skew_ms, clock_skew_warning) = match server_time {
+            Some(st) => evaluate_clock_skew(now_ms, st)?,
+            None => (0, false),
+        };
+
+        store.record_sync_outcome(
+            Some(&synced_at),
+            Some(clock_skew_ms),
+            Some(clock_skew_warning),
+            None,
+        )?;
+
+        Ok(SyncCycleReport {
+            push,
+            pull,
+            clock_skew_ms,
+            clock_skew_warning,
+            synced_at,
+        })
+    }
+}
+
+fn map_ureq_error(err: ureq::Error) -> SyncError {
+    match err {
+        ureq::Error::Status(status, resp) => {
+            let text = resp.into_string().unwrap_or_default();
+            if let Ok(env) = serde_json::from_str::<SyncErrorEnvelope>(&text) {
+                SyncError::HttpStatus {
+                    status,
+                    code: Some(env.error.code),
+                    message: env.error.message,
+                }
+            } else {
+                SyncError::HttpStatus {
+                    status,
+                    code: None,
+                    message: if text.is_empty() {
+                        format!("HTTP status {status}")
+                    } else {
+                        text
+                    },
+                }
+            }
+        }
+        ureq::Error::Transport(t) => SyncError::Transport(t.to_string()),
+    }
+}

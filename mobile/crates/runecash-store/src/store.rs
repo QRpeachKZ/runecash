@@ -1,0 +1,974 @@
+use std::fmt;
+use std::path::Path;
+
+use runecash_domain::{
+    Account, Category, CategoryKind, DomainError, SyncEntityPayload, SyncEntityType,
+    SyncPullChange, Transaction, TransactionStatus, TransactionType, new_uuidv7,
+    validate_device_id, validate_timestamp, validate_transfer_pair,
+};
+use rusqlite::{Connection, OptionalExtension, Transaction as SqlTx, params};
+use serde::{Deserialize, Serialize};
+
+use crate::migrations::apply_migrations;
+
+#[derive(Debug)]
+pub enum StoreError {
+    Domain(DomainError),
+    Sqlite(rusqlite::Error),
+    Json(serde_json::Error),
+    NotFound(String),
+}
+
+impl StoreError {
+    pub fn domain_code(&self) -> Option<&'static str> {
+        match self {
+            Self::Domain(d) => Some(d.code),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Domain(d) => write!(f, "{d}"),
+            Self::Sqlite(e) => write!(f, "SQLite error: {e}"),
+            Self::Json(e) => write!(f, "JSON error: {e}"),
+            Self::NotFound(m) => write!(f, "Not found: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+impl From<DomainError> for StoreError {
+    fn from(value: DomainError) -> Self {
+        Self::Domain(value)
+    }
+}
+
+impl From<serde_json::Error> for StoreError {
+    fn from(value: serde_json::Error) -> Self {
+        Self::Json(value)
+    }
+}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(err: rusqlite::Error) -> Self {
+        if let rusqlite::Error::SqliteFailure(_, Some(ref msg)) = err {
+            for code in [
+                "category_depth_exceeded",
+                "category_has_active_children",
+                "category_kind_mismatch",
+                "origin_immutable",
+            ] {
+                if msg.contains(code) {
+                    return Self::Domain(DomainError::new(code, msg.clone()));
+                }
+            }
+            if msg.contains("FOREIGN KEY constraint failed") {
+                return Self::Domain(DomainError::new("foreign_key_missing", msg.clone()));
+            }
+        }
+        Self::Sqlite(err)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncState {
+    pub last_synced_seq: i64,
+    pub device_id: String,
+    pub server_url: Option<String>,
+    pub auth_token: Option<String>,
+    pub clock_skew_warning: bool,
+    pub last_clock_skew_ms: u64,
+    pub last_sync_at: Option<String>,
+    pub last_sync_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxEntry {
+    pub entity_type: SyncEntityType,
+    pub entity_id: String,
+    pub queued_updated_at: String,
+    pub local_rev: i64,
+    pub last_error_code: Option<String>,
+    pub last_error_message: Option<String>,
+    pub payload: SyncEntityPayload,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PullApplyStats {
+    pub applied: usize,
+    pub kept_local_dirty: usize,
+    pub next_seq: i64,
+}
+
+pub struct Store {
+    pub(crate) conn: Connection,
+}
+
+impl Store {
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, StoreError> {
+        if let Some(parent) = path.as_ref().parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                StoreError::Domain(DomainError::new(
+                    "invalid_field",
+                    format!("Failed to create DB directory: {e}"),
+                ))
+            })?;
+        }
+        let mut conn = Connection::open(path)?;
+        let default_device = format!("mobile-{}", &new_uuidv7()[..13]);
+        apply_migrations(&mut conn, &default_device)?;
+        Ok(Self { conn })
+    }
+
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        let mut conn = Connection::open_in_memory()?;
+        let default_device = format!("mobile-{}", &new_uuidv7()[..13]);
+        apply_migrations(&mut conn, &default_device)?;
+        Ok(Self { conn })
+    }
+
+    pub fn schema_version(&self) -> Result<i32, StoreError> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?)
+    }
+
+    pub fn journal_mode(&self) -> Result<String, StoreError> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))?)
+    }
+
+    // ------------------------------------------------------------------------
+    // Accounts
+    // ------------------------------------------------------------------------
+
+    pub fn upsert_account(&self, acc: &Account) -> Result<(), StoreError> {
+        acc.validate()?;
+        let tx = self.conn.unchecked_transaction()?;
+        upsert_account_tx(&tx, acc)?;
+        enqueue_outbox_tx(&tx, SyncEntityType::Account, &acc.id, &acc.updated_at)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_account(&self, id: &str) -> Result<Option<Account>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT id, name, currency, opening_balance_minor, opening_balance_at, archived_at, updated_at, deleted_at
+                 FROM accounts WHERE id = ?1",
+                [id],
+                row_to_account,
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    pub fn list_accounts(&self, include_deleted: bool) -> Result<Vec<Account>, StoreError> {
+        let sql = if include_deleted {
+            "SELECT id, name, currency, opening_balance_minor, opening_balance_at, archived_at, updated_at, deleted_at
+             FROM accounts ORDER BY id ASC"
+        } else {
+            "SELECT id, name, currency, opening_balance_minor, opening_balance_at, archived_at, updated_at, deleted_at
+             FROM accounts WHERE deleted_at IS NULL ORDER BY id ASC"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map([], row_to_account)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn set_account_archived(
+        &self,
+        id: &str,
+        archived_at: Option<String>,
+        updated_at: String,
+    ) -> Result<Account, StoreError> {
+        validate_timestamp(&updated_at)?;
+        if let Some(ref ts) = archived_at {
+            validate_timestamp(ts)?;
+        }
+        let mut acc = self
+            .get_account(id)?
+            .ok_or_else(|| StoreError::NotFound(format!("Account '{id}'")))?;
+        acc.archived_at = archived_at;
+        acc.updated_at = updated_at;
+        self.upsert_account(&acc)?;
+        Ok(acc)
+    }
+
+    pub fn soft_delete_account(&self, id: &str, deleted_at: String) -> Result<Account, StoreError> {
+        validate_timestamp(&deleted_at)?;
+        let mut acc = self
+            .get_account(id)?
+            .ok_or_else(|| StoreError::NotFound(format!("Account '{id}'")))?;
+        acc.deleted_at = Some(deleted_at.clone());
+        acc.updated_at = deleted_at;
+        self.upsert_account(&acc)?;
+        Ok(acc)
+    }
+
+    // ------------------------------------------------------------------------
+    // Categories (Strict 2-Level)
+    // ------------------------------------------------------------------------
+
+    pub fn upsert_category(&self, cat: &Category) -> Result<(), StoreError> {
+        cat.validate()?;
+        let tx = self.conn.unchecked_transaction()?;
+        validate_category_in_tx(&tx, cat)?;
+        upsert_category_tx(&tx, cat)?;
+        enqueue_outbox_tx(&tx, SyncEntityType::Category, &cat.id, &cat.updated_at)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_category(&self, id: &str) -> Result<Option<Category>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT id, parent_id, name, kind, color, icon, updated_at, deleted_at
+                 FROM categories WHERE id = ?1",
+                [id],
+                row_to_category,
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    pub fn list_categories(&self, include_deleted: bool) -> Result<Vec<Category>, StoreError> {
+        let sql = if include_deleted {
+            "SELECT id, parent_id, name, kind, color, icon, updated_at, deleted_at
+             FROM categories ORDER BY (parent_id IS NOT NULL) ASC, COALESCE(parent_id, '') ASC, id ASC"
+        } else {
+            "SELECT id, parent_id, name, kind, color, icon, updated_at, deleted_at
+             FROM categories WHERE deleted_at IS NULL
+             ORDER BY (parent_id IS NOT NULL) ASC, COALESCE(parent_id, '') ASC, id ASC"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map([], row_to_category)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn soft_delete_category(
+        &self,
+        id: &str,
+        deleted_at: String,
+    ) -> Result<Category, StoreError> {
+        validate_timestamp(&deleted_at)?;
+        let mut cat = self
+            .get_category(id)?
+            .ok_or_else(|| StoreError::NotFound(format!("Category '{id}'")))?;
+        cat.deleted_at = Some(deleted_at.clone());
+        cat.updated_at = deleted_at;
+        self.upsert_category(&cat)?;
+        Ok(cat)
+    }
+
+    // ------------------------------------------------------------------------
+    // Transactions & Atomic Paired Transfers
+    // ------------------------------------------------------------------------
+
+    pub fn upsert_transaction(&self, tx_entity: &Transaction) -> Result<(), StoreError> {
+        tx_entity.validate()?;
+        let sql_tx = self.conn.unchecked_transaction()?;
+        validate_tx_origin_and_fks(&sql_tx, tx_entity)?;
+        upsert_transaction_tx(&sql_tx, tx_entity)?;
+        enqueue_outbox_tx(
+            &sql_tx,
+            SyncEntityType::Transaction,
+            &tx_entity.id,
+            &tx_entity.updated_at,
+        )?;
+        sql_tx.commit()?;
+        Ok(())
+    }
+
+    pub fn create_transfer(
+        &self,
+        out_leg: &Transaction,
+        in_leg: &Transaction,
+    ) -> Result<(), StoreError> {
+        validate_transfer_pair(out_leg, in_leg)?;
+        let sql_tx = self.conn.unchecked_transaction()?;
+        validate_tx_origin_and_fks(&sql_tx, out_leg)?;
+        validate_tx_origin_and_fks(&sql_tx, in_leg)?;
+        upsert_transaction_tx(&sql_tx, out_leg)?;
+        upsert_transaction_tx(&sql_tx, in_leg)?;
+        enqueue_outbox_tx(
+            &sql_tx,
+            SyncEntityType::Transaction,
+            &out_leg.id,
+            &out_leg.updated_at,
+        )?;
+        enqueue_outbox_tx(
+            &sql_tx,
+            SyncEntityType::Transaction,
+            &in_leg.id,
+            &in_leg.updated_at,
+        )?;
+        sql_tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_transaction(&self, id: &str) -> Result<Option<Transaction>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT id, account_id, category_id, type, amount_minor, occurred_at, note, tags,
+                        transfer_group_id, status, origin, updated_at, deleted_at
+                 FROM transactions WHERE id = ?1",
+                [id],
+                row_to_transaction,
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    pub fn soft_delete_transaction(
+        &self,
+        id: &str,
+        deleted_at: String,
+    ) -> Result<Transaction, StoreError> {
+        validate_timestamp(&deleted_at)?;
+        let mut item = self
+            .get_transaction(id)?
+            .ok_or_else(|| StoreError::NotFound(format!("Transaction '{id}'")))?;
+        item.deleted_at = Some(deleted_at.clone());
+        item.updated_at = deleted_at;
+        self.upsert_transaction(&item)?;
+        Ok(item)
+    }
+
+    // ------------------------------------------------------------------------
+    // Sync Outbox & Sync State
+    // ------------------------------------------------------------------------
+
+    pub fn outbox_count(&self) -> Result<usize, StoreError> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM sync_outbox", [], |r| r.get(0))?;
+        Ok(count.max(0) as usize)
+    }
+
+    pub fn outbox_rejected_count(&self) -> Result<usize, StoreError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM sync_outbox WHERE last_error_code IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
+    /// Reads up to `limit` pending outbox entries (non-rejected first, in topological order).
+    pub fn pending_outbox_batch(&self, limit: usize) -> Result<Vec<OutboxEntry>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT entity_type, entity_id, queued_updated_at, local_rev, last_error_code, last_error_message
+             FROM sync_outbox
+             WHERE last_error_code IS NULL
+             ORDER BY
+               CASE entity_type
+                 WHEN 'account' THEN 0
+                 WHEN 'category' THEN 1
+                 ELSE 2
+               END ASC,
+               queued_updated_at ASC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit as i64], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+            ))
+        })?;
+
+        let mut entries = Vec::new();
+        for row in rows {
+            let (etype_s, eid, queued_at, local_rev, err_code, err_msg) = row?;
+            let entity_type = SyncEntityType::parse(&etype_s)?;
+            let payload = match entity_type {
+                SyncEntityType::Account => {
+                    let Some(a) = self.get_account(&eid)? else {
+                        continue;
+                    };
+                    SyncEntityPayload::Account(a)
+                }
+                SyncEntityType::Category => {
+                    let Some(c) = self.get_category(&eid)? else {
+                        continue;
+                    };
+                    SyncEntityPayload::Category(c)
+                }
+                SyncEntityType::Transaction => {
+                    let Some(t) = self.get_transaction(&eid)? else {
+                        continue;
+                    };
+                    SyncEntityPayload::Transaction(t)
+                }
+            };
+            entries.push(OutboxEntry {
+                entity_type,
+                entity_id: eid,
+                queued_updated_at: queued_at,
+                local_rev,
+                last_error_code: err_code,
+                last_error_message: err_msg,
+                payload,
+            });
+        }
+
+        // Ensure root categories strictly precede child categories in the batch.
+        entries.sort_by_key(|e| e.payload.topological_tier());
+        Ok(entries)
+    }
+
+    /// Removes acknowledged items ONLY when `local_rev` still matches (protecting concurrent edits),
+    /// and marks rejected items with their error code without silently dropping them.
+    pub fn finish_push_batch(
+        &self,
+        acked: &[(SyncEntityType, String, i64)],
+        rejected: &[(SyncEntityType, String, i64, String, Option<String>)],
+    ) -> Result<usize, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut removed = 0usize;
+        for (etype, eid, local_rev) in acked {
+            removed += tx.execute(
+                "DELETE FROM sync_outbox WHERE entity_type = ?1 AND entity_id = ?2 AND local_rev = ?3",
+                params![etype.as_str(), eid, local_rev],
+            )?;
+        }
+        for (etype, eid, local_rev, code, msg) in rejected {
+            tx.execute(
+                "UPDATE sync_outbox
+                 SET last_error_code = ?4, last_error_message = ?5
+                 WHERE entity_type = ?1 AND entity_id = ?2 AND local_rev = ?3",
+                params![etype.as_str(), eid, local_rev, code, msg],
+            )?;
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// Queues every local entity (accounts, categories, transactions, including tombstones) into
+    /// `sync_outbox` for offline-to-VPS bootstrap per `contracts/sync-protocol.md` § 7.
+    pub fn queue_all_for_bootstrap(&self) -> Result<usize, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut count = 0usize;
+        {
+            let mut stmt = tx.prepare("SELECT id, updated_at FROM accounts")?;
+            let rows: Vec<(String, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            for (id, upd) in rows {
+                enqueue_outbox_tx(&tx, SyncEntityType::Account, &id, &upd)?;
+                count += 1;
+            }
+        }
+        {
+            let mut stmt = tx.prepare(
+                "SELECT id, updated_at FROM categories
+                 ORDER BY (parent_id IS NOT NULL) ASC, id ASC",
+            )?;
+            let rows: Vec<(String, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            for (id, upd) in rows {
+                enqueue_outbox_tx(&tx, SyncEntityType::Category, &id, &upd)?;
+                count += 1;
+            }
+        }
+        {
+            let mut stmt = tx.prepare("SELECT id, updated_at FROM transactions")?;
+            let rows: Vec<(String, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            for (id, upd) in rows {
+                enqueue_outbox_tx(&tx, SyncEntityType::Transaction, &id, &upd)?;
+                count += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    /// Applies pulled server changes in strict topological order inside one SQLite transaction,
+    /// respecting client Pull LWW rules (`contracts/sync-protocol.md` § 4) and advancing `last_synced_seq`.
+    pub fn apply_pulled_changes(
+        &self,
+        changes: &[SyncPullChange],
+        next_seq: i64,
+    ) -> Result<PullApplyStats, StoreError> {
+        let mut ordered: Vec<&SyncPullChange> = changes.iter().collect();
+        ordered.sort_by_key(|c| (c.payload.topological_tier(), c.server_seq));
+
+        let tx = self.conn.unchecked_transaction()?;
+        let mut stats = PullApplyStats {
+            next_seq,
+            ..Default::default()
+        };
+
+        for change in ordered {
+            let etype = change.payload.entity_type();
+            let eid = change.payload.entity_id();
+            let dirty: bool = tx
+                .query_row(
+                    "SELECT 1 FROM sync_outbox WHERE entity_type = ?1 AND entity_id = ?2",
+                    params![etype.as_str(), eid],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+
+            match &change.payload {
+                SyncEntityPayload::Account(remote) => {
+                    remote.validate()?;
+                    let local: Option<Account> = tx
+                        .query_row(
+                            "SELECT id, name, currency, opening_balance_minor, opening_balance_at, archived_at, updated_at, deleted_at
+                             FROM accounts WHERE id = ?1",
+                            [&remote.id],
+                            row_to_account,
+                        )
+                        .optional()?;
+                    if let Some(ref l) = local
+                        && remote.updated_at < l.updated_at
+                        && dirty
+                    {
+                        stats.kept_local_dirty += 1;
+                        continue;
+                    }
+                    upsert_account_tx(&tx, remote)?;
+                    if dirty {
+                        tx.execute(
+                            "DELETE FROM sync_outbox WHERE entity_type = 'account' AND entity_id = ?1 AND queued_updated_at <= ?2",
+                            params![&remote.id, &remote.updated_at],
+                        )?;
+                    }
+                    stats.applied += 1;
+                }
+                SyncEntityPayload::Category(remote) => {
+                    remote.validate()?;
+                    let local: Option<Category> = tx
+                        .query_row(
+                            "SELECT id, parent_id, name, kind, color, icon, updated_at, deleted_at
+                             FROM categories WHERE id = ?1",
+                            [&remote.id],
+                            row_to_category,
+                        )
+                        .optional()?;
+                    if let Some(ref l) = local
+                        && remote.updated_at < l.updated_at
+                        && dirty
+                    {
+                        stats.kept_local_dirty += 1;
+                        continue;
+                    }
+                    validate_category_in_tx(&tx, remote)?;
+                    upsert_category_tx(&tx, remote)?;
+                    if dirty {
+                        tx.execute(
+                            "DELETE FROM sync_outbox WHERE entity_type = 'category' AND entity_id = ?1 AND queued_updated_at <= ?2",
+                            params![&remote.id, &remote.updated_at],
+                        )?;
+                    }
+                    stats.applied += 1;
+                }
+                SyncEntityPayload::Transaction(remote) => {
+                    remote.validate()?;
+                    let local: Option<Transaction> = tx
+                        .query_row(
+                            "SELECT id, account_id, category_id, type, amount_minor, occurred_at, note, tags,
+                                    transfer_group_id, status, origin, updated_at, deleted_at
+                             FROM transactions WHERE id = ?1",
+                            [&remote.id],
+                            row_to_transaction,
+                        )
+                        .optional()?;
+                    if let Some(ref l) = local
+                        && remote.updated_at < l.updated_at
+                        && dirty
+                    {
+                        stats.kept_local_dirty += 1;
+                        continue;
+                    }
+                    upsert_transaction_tx(&tx, remote)?;
+                    if dirty {
+                        tx.execute(
+                            "DELETE FROM sync_outbox WHERE entity_type = 'transaction' AND entity_id = ?1 AND queued_updated_at <= ?2",
+                            params![&remote.id, &remote.updated_at],
+                        )?;
+                    }
+                    stats.applied += 1;
+                }
+            }
+        }
+
+        tx.execute(
+            "UPDATE sync_state SET last_synced_seq = MAX(last_synced_seq, ?1) WHERE id = 1",
+            [next_seq],
+        )?;
+        tx.commit()?;
+        Ok(stats)
+    }
+
+    pub fn get_sync_state(&self) -> Result<SyncState, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT last_synced_seq, device_id, server_url, auth_token, clock_skew_warning,
+                        last_clock_skew_ms, last_sync_at, last_sync_error
+                 FROM sync_state WHERE id = 1",
+                [],
+                |r| {
+                    Ok(SyncState {
+                        last_synced_seq: r.get(0)?,
+                        device_id: r.get(1)?,
+                        server_url: r.get(2)?,
+                        auth_token: r.get(3)?,
+                        clock_skew_warning: r.get::<_, i64>(4)? != 0,
+                        last_clock_skew_ms: r.get::<_, i64>(5)?.max(0) as u64,
+                        last_sync_at: r.get(6)?,
+                        last_sync_error: r.get(7)?,
+                    })
+                },
+            )
+            .map_err(StoreError::from)
+    }
+
+    pub fn update_sync_config(
+        &self,
+        server_url: Option<&str>,
+        auth_token: Option<&str>,
+        device_id: Option<&str>,
+    ) -> Result<SyncState, StoreError> {
+        if let Some(did) = device_id {
+            validate_device_id(did)?;
+            self.conn
+                .execute("UPDATE sync_state SET device_id = ?1 WHERE id = 1", [did])?;
+        }
+        let clean_url = server_url
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty());
+        let clean_token = auth_token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        self.conn.execute(
+            "UPDATE sync_state SET server_url = ?1, auth_token = ?2 WHERE id = 1",
+            params![clean_url, clean_token],
+        )?;
+        self.get_sync_state()
+    }
+
+    pub fn record_sync_outcome(
+        &self,
+        last_sync_at: Option<&str>,
+        clock_skew_ms: Option<u64>,
+        clock_skew_warning: Option<bool>,
+        last_sync_error: Option<&str>,
+    ) -> Result<(), StoreError> {
+        if let Some(ts) = last_sync_at {
+            validate_timestamp(ts)?;
+            self.conn
+                .execute("UPDATE sync_state SET last_sync_at = ?1 WHERE id = 1", [ts])?;
+        }
+        if let (Some(ms), Some(warn)) = (clock_skew_ms, clock_skew_warning) {
+            self.conn.execute(
+                "UPDATE sync_state SET last_clock_skew_ms = ?1, clock_skew_warning = ?2 WHERE id = 1",
+                params![ms as i64, if warn { 1i64 } else { 0i64 }],
+            )?;
+        }
+        self.conn.execute(
+            "UPDATE sync_state SET last_sync_error = ?1 WHERE id = 1",
+            [last_sync_error],
+        )?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------------
+    // App Preferences
+    // ------------------------------------------------------------------------
+
+    pub fn get_pref(&self, key: &str) -> Result<Option<String>, StoreError> {
+        self.conn
+            .query_row("SELECT value FROM app_prefs WHERE key = ?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    pub fn set_pref(&self, key: &str, value: &str) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO app_prefs (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+}
+
+// ============================================================================
+// Internal SQL Transaction Helpers
+// ============================================================================
+
+pub(crate) fn upsert_account_tx(tx: &SqlTx<'_>, acc: &Account) -> Result<(), StoreError> {
+    tx.execute(
+        "INSERT INTO accounts (id, name, currency, opening_balance_minor, opening_balance_at, archived_at, updated_at, deleted_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           currency = excluded.currency,
+           opening_balance_minor = excluded.opening_balance_minor,
+           opening_balance_at = excluded.opening_balance_at,
+           archived_at = excluded.archived_at,
+           updated_at = excluded.updated_at,
+           deleted_at = excluded.deleted_at",
+        params![
+            acc.id,
+            acc.name,
+            acc.currency,
+            acc.opening_balance_minor,
+            acc.opening_balance_at,
+            acc.archived_at,
+            acc.updated_at,
+            acc.deleted_at,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn validate_category_in_tx(tx: &SqlTx<'_>, cat: &Category) -> Result<(), StoreError> {
+    if let Some(ref pid) = cat.parent_id {
+        let parent: Option<Category> = tx
+            .query_row(
+                "SELECT id, parent_id, name, kind, color, icon, updated_at, deleted_at
+                 FROM categories WHERE id = ?1",
+                [pid],
+                row_to_category,
+            )
+            .optional()?;
+        let Some(parent) = parent else {
+            return Err(StoreError::Domain(DomainError::new(
+                "foreign_key_missing",
+                format!("Parent category '{pid}' does not exist"),
+            )));
+        };
+        let active_children: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM categories WHERE parent_id = ?1 AND deleted_at IS NULL",
+            [&cat.id],
+            |r| r.get(0),
+        )?;
+        if active_children > 0 {
+            return Err(StoreError::Domain(DomainError::new(
+                "category_has_active_children",
+                "Cannot move root category with active children to Level 2",
+            )));
+        }
+
+        cat.validate_against_parent(&parent)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn upsert_category_tx(tx: &SqlTx<'_>, cat: &Category) -> Result<(), StoreError> {
+    tx.execute(
+        "INSERT INTO categories (id, parent_id, name, kind, color, icon, updated_at, deleted_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(id) DO UPDATE SET
+           parent_id = excluded.parent_id,
+           name = excluded.name,
+           kind = excluded.kind,
+           color = excluded.color,
+           icon = excluded.icon,
+           updated_at = excluded.updated_at,
+           deleted_at = excluded.deleted_at",
+        params![
+            cat.id,
+            cat.parent_id,
+            cat.name,
+            cat.kind.as_str(),
+            cat.color,
+            cat.icon,
+            cat.updated_at,
+            cat.deleted_at,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn validate_tx_origin_and_fks(
+    tx: &SqlTx<'_>,
+    entity: &Transaction,
+) -> Result<(), StoreError> {
+    let existing_origin: Option<String> = tx
+        .query_row(
+            "SELECT origin FROM transactions WHERE id = ?1",
+            [&entity.id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(orig) = existing_origin
+        && orig != entity.origin
+    {
+        return Err(StoreError::Domain(DomainError::new(
+            "origin_immutable",
+            format!(
+                "Cannot change Transaction.origin from '{orig}' to '{}'",
+                entity.origin
+            ),
+        )));
+    }
+    let acc_exists: bool = tx
+        .query_row(
+            "SELECT 1 FROM accounts WHERE id = ?1",
+            [&entity.account_id],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if !acc_exists {
+        return Err(StoreError::Domain(DomainError::new(
+            "foreign_key_missing",
+            format!("Account '{}' does not exist", entity.account_id),
+        )));
+    }
+    if let Some(ref cid) = entity.category_id {
+        let cat_exists: bool = tx
+            .query_row("SELECT 1 FROM categories WHERE id = ?1", [cid], |_| {
+                Ok(true)
+            })
+            .optional()?
+            .unwrap_or(false);
+        if !cat_exists {
+            return Err(StoreError::Domain(DomainError::new(
+                "foreign_key_missing",
+                format!("Category '{cid}' does not exist"),
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn upsert_transaction_tx(
+    tx: &SqlTx<'_>,
+    entity: &Transaction,
+) -> Result<(), StoreError> {
+    let tags_json = serde_json::to_string(&entity.normalized_tags())?;
+    tx.execute(
+        "INSERT INTO transactions (
+           id, account_id, category_id, type, amount_minor, occurred_at, note, tags,
+           transfer_group_id, status, origin, updated_at, deleted_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+         ON CONFLICT(id) DO UPDATE SET
+           account_id = excluded.account_id,
+           category_id = excluded.category_id,
+           type = excluded.type,
+           amount_minor = excluded.amount_minor,
+           occurred_at = excluded.occurred_at,
+           note = excluded.note,
+           tags = excluded.tags,
+           transfer_group_id = excluded.transfer_group_id,
+           status = excluded.status,
+           origin = excluded.origin,
+           updated_at = excluded.updated_at,
+           deleted_at = excluded.deleted_at",
+        params![
+            entity.id,
+            entity.account_id,
+            entity.category_id,
+            entity.tx_type.as_str(),
+            entity.amount_minor,
+            entity.occurred_at,
+            entity.note,
+            tags_json,
+            entity.transfer_group_id,
+            entity.status.as_str(),
+            entity.origin,
+            entity.updated_at,
+            entity.deleted_at,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn enqueue_outbox_tx(
+    tx: &SqlTx<'_>,
+    entity_type: SyncEntityType,
+    entity_id: &str,
+    updated_at: &str,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "INSERT INTO sync_outbox (entity_type, entity_id, queued_updated_at, local_rev, last_error_code, last_error_message)
+         VALUES (?1, ?2, ?3, 1, NULL, NULL)
+         ON CONFLICT(entity_type, entity_id) DO UPDATE SET
+           queued_updated_at = excluded.queued_updated_at,
+           local_rev = sync_outbox.local_rev + 1,
+           last_error_code = NULL,
+           last_error_message = NULL",
+        params![entity_type.as_str(), entity_id, updated_at],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn row_to_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
+    Ok(Account {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        currency: r.get(2)?,
+        opening_balance_minor: r.get(3)?,
+        opening_balance_at: r.get(4)?,
+        archived_at: r.get(5)?,
+        updated_at: r.get(6)?,
+        deleted_at: r.get(7)?,
+    })
+}
+
+pub(crate) fn row_to_category(r: &rusqlite::Row<'_>) -> rusqlite::Result<Category> {
+    let kind_s: String = r.get(3)?;
+    let kind = CategoryKind::parse(&kind_s).unwrap_or(CategoryKind::Expense);
+    Ok(Category {
+        id: r.get(0)?,
+        parent_id: r.get(1)?,
+        name: r.get(2)?,
+        kind,
+        color: r.get(4)?,
+        icon: r.get(5)?,
+        updated_at: r.get(6)?,
+        deleted_at: r.get(7)?,
+    })
+}
+
+pub(crate) fn row_to_transaction(r: &rusqlite::Row<'_>) -> rusqlite::Result<Transaction> {
+    let tx_type_s: String = r.get(3)?;
+    let tags_json: String = r.get(7)?;
+    let status_s: String = r.get(9)?;
+    let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+    Ok(Transaction {
+        id: r.get(0)?,
+        account_id: r.get(1)?,
+        category_id: r.get(2)?,
+        tx_type: TransactionType::parse(&tx_type_s).unwrap_or(TransactionType::Expense),
+        amount_minor: r.get(4)?,
+        occurred_at: r.get(5)?,
+        note: r.get(6)?,
+        tags,
+        transfer_group_id: r.get(8)?,
+        status: TransactionStatus::parse(&status_s).unwrap_or(TransactionStatus::Confirmed),
+        origin: r.get(10)?,
+        updated_at: r.get(11)?,
+        deleted_at: r.get(12)?,
+    })
+}
