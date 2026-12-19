@@ -326,7 +326,15 @@ def _merge_account_segments(
         seg_fin_seq = [_row_financial_key(r) for r in seg_rows]
         if len(seg_fin_seq) >= 2 and _is_contiguous_subsequence(seg_fin_seq, cur_fin_seq):
             return True
-        return len(cur_fin_seq) >= 2 and _is_contiguous_subsequence(cur_fin_seq, seg_fin_seq)
+        if len(cur_fin_seq) >= 2 and _is_contiguous_subsequence(cur_fin_seq, seg_fin_seq):
+            return True
+        # Also detect partial boundary overlaps (length >= 2) where categories were edited
+        # on all shared rows while both exports still carry unique rows outside the overlap.
+        max_k = min(len(cur_fin_seq), len(seg_fin_seq))
+        return any(
+            cur_fin_seq[-k:] == seg_fin_seq[:k] or seg_fin_seq[-k:] == cur_fin_seq[:k]
+            for k in range(2, max_k + 1)
+        )
 
     def _can_concat_after(
         seg: ParsedSheet,

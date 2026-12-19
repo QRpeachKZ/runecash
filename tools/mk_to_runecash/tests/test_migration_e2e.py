@@ -2235,3 +2235,99 @@ def test_e2e_same_minute_distinct_ops_repeating_balance_transition_merge(tmp_pat
     assert [t["note"] for t in snap["transactions"]] == ["Coffee", "Refund", "Tea"]
     balances = validate_snapshot_v1(snap, require_migration_rules=True)
     assert balances[snap["accounts"][0]["id"]] == 9000
+
+
+def test_negative_partial_boundary_overlap_with_edited_categories_rejected(tmp_path: Path) -> None:
+    """Partial overlap (>=2 shared rows) whose categories changed must fail as overlap_conflict."""
+    cat_map = tmp_path / "map.json"
+    cat_map.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "mappings": [
+                    {
+                        "source_parent": "Food",
+                        "source_category": "Coffee",
+                        "parent": "Food",
+                        "child": "Coffee",
+                        "kind": "expense",
+                    },
+                    {
+                        "source_parent": "Food",
+                        "source_category": "Tea",
+                        "parent": "Food",
+                        "child": "Tea",
+                        "kind": "expense",
+                    },
+                    {
+                        "source_parent": "",
+                        "source_category": "RefundA",
+                        "parent": "RefundA",
+                        "child": None,
+                        "kind": "income",
+                    },
+                    {
+                        "source_parent": "",
+                        "source_category": "RefundB",
+                        "parent": "RefundB",
+                        "child": None,
+                        "kind": "income",
+                    },
+                    {
+                        "source_parent": "",
+                        "source_category": "Salary",
+                        "parent": "Salary",
+                        "child": None,
+                        "kind": "income",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    f1 = tmp_path / "feb9_10.xlsx"
+    wb1 = openpyxl.Workbook()
+    _write_mk_sheet(
+        wb1.active,
+        account_name="Wallet USD",
+        currency="USD",
+        period="2/9/2026 - 2/10/2026",
+        opening="50.00",
+        total_income="60.00",
+        total_expense="10.00",
+        closing="100.00",
+        rows=[
+            ["2/10/2026", "14:00", "Income", "", "RefundA", "10.00", "100.00", "ref", "", ""],
+            ["2/10/2026", "14:00", "Expense", "Food", "Coffee", "10.00", "90.00", "buy", "", ""],
+            ["2/9/2026", "09:00", "Income", "", "Salary", "50.00", "100.00", "pay", "", ""],
+        ],
+    )
+    wb1.save(f1)
+
+    f2 = tmp_path / "feb10_11.xlsx"
+    wb2 = openpyxl.Workbook()
+    _write_mk_sheet(
+        wb2.active,
+        account_name="Wallet USD",
+        currency="USD",
+        period="2/10/2026 - 2/11/2026",
+        opening="100.00",
+        total_income="10.00",
+        total_expense="15.00",
+        closing="95.00",
+        rows=[
+            ["2/11/2026", "09:00", "Expense", "Food", "Coffee", "5.00", "95.00", "next", "", ""],
+            ["2/10/2026", "14:00", "Income", "", "RefundB", "10.00", "100.00", "ref", "", ""],
+            ["2/10/2026", "14:00", "Expense", "Food", "Tea", "10.00", "90.00", "buy", "", ""],
+        ],
+    )
+    wb2.save(f2)
+
+    out = tmp_path / "partial_cat_edit.json"
+    res = _run_cli(
+        "convert", str(f1), str(f2), "--map", str(cat_map), "--tz", "UTC", "--out", str(out)
+    )
+    assert res.returncode != 0
+    assert "overlap_conflict" in res.stderr
+    assert not out.exists()
