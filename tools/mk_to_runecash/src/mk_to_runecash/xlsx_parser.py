@@ -562,16 +562,23 @@ def _require_footer_only_below(
     for r in range(first_row, last_row + 1):
         if r in stacked_value_rows or _is_row_blank(ws, r, table_cols):
             continue
-        cells = [ws.cell(row=r, column=c).value for c in table_cols]
+        all_cells = [ws.cell(row=r, column=c).value for c in range(1, max_col + 1)]
         has_summary_label = any(
-            isinstance(v, str) and _find_summary_key(v) is not None for v in cells
+            isinstance(v, str)
+            and (_find_summary_key(v) is not None or _parse_inline_kv(v) is not None)
+            for v in all_cells
         )
         if has_summary_label:
             continue
+        first_non_empty = next(
+            (v for v in all_cells if v is not None and (not isinstance(v, str) or v.strip())),
+            None,
+        )
         date_val = ws.cell(row=r, column=date_col).value if date_col else None
         # Explicit non-empty footer markers (e.g. "Total", "Exported from...") are valid footers.
-        is_named_footer = (
-            isinstance(date_val, str) and bool(date_val.strip()) and _is_footer_marker(date_val)
+        is_named_footer = any(
+            isinstance(v, str) and bool(v.strip()) and _is_footer_marker(v)
+            for v in (date_val, first_non_empty)
         )
         if is_named_footer:
             continue

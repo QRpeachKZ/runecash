@@ -288,17 +288,28 @@ def _normalize_separators(
             return text.replace(",", "")
         return text.replace(",", ".")
 
-    if has_dot and text.count(".") > 1:
-        # Multiple dots are thousands separators (e.g. 1.000.000); validate grouping.
-        if not _DOT_GROUPING_RE.match(text):
+    if has_dot:
+        if text.count(".") > 1:
+            # Multiple dots are thousands separators (e.g. 1.000.000); validate grouping.
+            if not _DOT_GROUPING_RE.match(text):
+                raise MigrationError(
+                    f"Malformed thousands grouping in amount {raw!r}",
+                    code="invalid_amount",
+                    file_path=file_path,
+                    sheet=sheet,
+                    row=row,
+                )
+            return text.replace(".", "")
+        if _DOT_GROUPING_RE.match(text) and (currency is None or minor_units_for(currency) < 3):
             raise MigrationError(
-                f"Malformed thousands grouping in amount {raw!r}",
+                f"Ambiguous dot separator in {currency or 'monetary'} amount {raw!r}: "
+                "cannot distinguish thousands grouping from 3-decimal fractional part; "
+                "remove the thousands separator or include explicit decimals",
                 code="invalid_amount",
                 file_path=file_path,
                 sheet=sheet,
                 row=row,
             )
-        return text.replace(".", "")
 
     return text
 

@@ -2331,3 +2331,116 @@ def test_negative_partial_boundary_overlap_with_edited_categories_rejected(tmp_p
     assert res.returncode != 0
     assert "overlap_conflict" in res.stderr
     assert not out.exists()
+
+    # Positive counterpart: two independent purchase+refund pairs in the same minute with
+    # different categories AND different notes must merge cleanly instead of falsely conflicting.
+    f3 = tmp_path / "feb10_11_distinct_notes.xlsx"
+    wb3 = openpyxl.Workbook()
+    _write_mk_sheet(
+        wb3.active,
+        account_name="Wallet USD",
+        currency="USD",
+        period="2/10/2026 - 2/11/2026",
+        opening="100.00",
+        total_income="10.00",
+        total_expense="15.00",
+        closing="95.00",
+        rows=[
+            ["2/11/2026", "09:00", "Expense", "Food", "Coffee", "5.00", "95.00", "next", "", ""],
+            ["2/10/2026", "14:00", "Income", "", "RefundB", "10.00", "100.00", "tea ref", "", ""],
+            ["2/10/2026", "14:00", "Expense", "Food", "Tea", "10.00", "90.00", "tea buy", "", ""],
+        ],
+    )
+    wb3.save(f3)
+    out_ok = tmp_path / "distinct_pairs_ok.json"
+    res_ok = _run_cli(
+        "convert", str(f1), str(f3), "--map", str(cat_map), "--tz", "UTC", "--out", str(out_ok)
+    )
+    assert res_ok.returncode == 0, res_ok.stderr
+    snap_ok = json.loads(out_ok.read_text(encoding="utf-8"))
+    assert len(snap_ok["transactions"]) == 6
+    balances_ok = validate_snapshot_v1(snap_ok, require_migration_rules=True)
+    assert balances_ok[snap_ok["accounts"][0]["id"]] == 9500
+
+
+def test_negative_vnd_single_dot_thousands_and_path_tz_and_leading_col_footer(
+    tmp_path: Path,
+) -> None:
+    """Reject ambiguous single-dot VND thousands, path-like --tz; accept leading-col footer."""
+    cat_map = tmp_path / "map.json"
+    cat_map.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "mappings": [
+                    {
+                        "source_parent": "Food",
+                        "source_category": "Pho",
+                        "parent": "Food",
+                        "child": "Pho",
+                        "kind": "expense",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # F1: VND text cells with single-dot thousands ("500.000", "50.000") must NOT silently
+    # divide by 1,000 into 500 and 50 minor units — must abort with invalid_amount.
+    vnd_dot = tmp_path / "vnd_dot.xlsx"
+    wb = openpyxl.Workbook()
+    _write_mk_sheet(
+        wb.active,
+        account_name="VND Wallet",
+        currency="VND",
+        period="1/1/2026 - 1/31/2026",
+        opening="500.000",
+        total_income="0",
+        total_expense="50.000",
+        closing="450.000",
+        rows=[
+            ["1/10/2026", "12:00", "Expense", "Food", "Pho", "50.000", "450.000", "Pho", "", ""],
+        ],
+    )
+    wb.save(vnd_dot)
+    out_vnd = tmp_path / "vnd_dot.json"
+    res_vnd = _run_cli(
+        "convert", str(vnd_dot), "--map", str(cat_map), "--tz", "UTC", "--out", str(out_vnd)
+    )
+    assert res_vnd.returncode != 0
+    assert "invalid_amount" in res_vnd.stderr
+    assert "Ambiguous dot separator" in res_vnd.stderr
+    assert not out_vnd.exists()
+
+    # F3: Path-like --tz value (raises ValueError in ZoneInfo) returns clean invalid_timezone.
+    res_tz = _run_cli(
+        "convert", str(vnd_dot), "--map", str(cat_map), "--tz", "/etc/passwd", "--out", str(out_vnd)
+    )
+    assert res_tz.returncode != 0
+    assert "invalid_timezone" in res_tz.stderr
+    assert "Traceback" not in res_tz.stderr
+    assert not out_vnd.exists()
+
+    # F2: Leading non-table `No.` column with inline summary and "Total" footer in col A.
+    leading = tmp_path / "leading_col.xlsx"
+    wb2 = openpyxl.Workbook()
+    ws2 = wb2.active
+    ws2.title = "Wallet USD"
+    ws2.append(["Account: Wallet USD", "Currency: USD"])
+    ws2.append(["Opening balance: 100.00"])
+    ws2.append(["No.", "Date", "Time", "Type", "Parent Category", "Category", "Amount", "Balance"])
+    ws2.append([1, "1/10/2026", "12:00", "Expense", "Food", "Pho", "10.00", "90.00"])
+    ws2.append([])
+    ws2.append(["Total", "", "", "", "", "", "10.00", ""])
+    ws2.append(["Closing balance: 90.00"])
+    wb2.save(leading)
+
+    out_lead = tmp_path / "leading_col.json"
+    res_lead = _run_cli(
+        "convert", str(leading), "--map", str(cat_map), "--tz", "UTC", "--out", str(out_lead)
+    )
+    assert res_lead.returncode == 0, res_lead.stderr
+    snap = json.loads(out_lead.read_text(encoding="utf-8"))
+    balances = validate_snapshot_v1(snap, require_migration_rules=True)
+    assert balances[snap["accounts"][0]["id"]] == 9000

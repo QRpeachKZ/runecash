@@ -36,7 +36,7 @@ def load_timezone(tz_name: str | None) -> ZoneInfo:
     cleaned = tz_name.strip()
     try:
         return ZoneInfo(cleaned)
-    except ZoneInfoNotFoundError as exc:
+    except (ZoneInfoNotFoundError, ValueError) as exc:
         raise MigrationError(
             f"Unknown IANA timezone {cleaned!r}",
             code="invalid_timezone",

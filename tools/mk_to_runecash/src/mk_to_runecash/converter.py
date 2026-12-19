@@ -290,15 +290,19 @@ def _merge_account_segments(
         )
 
     def _row_financial_key(r: RawTransactionRow) -> tuple[Any, ...]:
+        """Financial + descriptive identity excluding category, used to detect category edits."""
         return (
             r.occurred_at_utc,
             r.tx_type,
             r.amount_minor,
+            r.note or "",
+            tuple(r.tags),
             r.prev_balance_minor,
             r.computed_balance_minor,
         )
 
     def _row_core_key(r: RawTransactionRow) -> tuple[Any, ...]:
+        """Financial + category identity excluding note/tags, used to detect note/tag edits."""
         return (
             r.occurred_at_utc,
             r.tx_type,
@@ -320,7 +324,8 @@ def _merge_account_segments(
         cur_core_keys: set[tuple[Any, ...]],
         cur_fin_seq: list[tuple[Any, ...]],
     ) -> bool:
-        """Detect edited re-exports without false-positiving on distinct same-minute ops."""
+        """Detect edited re-exports (note/tag edits or category edits) without
+        false-positiving on genuinely distinct same-minute operations."""
         if any(_row_core_key(r) in cur_core_keys for r in seg_rows):
             return True
         seg_fin_seq = [_row_financial_key(r) for r in seg_rows]
@@ -329,7 +334,7 @@ def _merge_account_segments(
         if len(cur_fin_seq) >= 2 and _is_contiguous_subsequence(cur_fin_seq, seg_fin_seq):
             return True
         # Also detect partial boundary overlaps (length >= 2) where categories were edited
-        # on all shared rows while both exports still carry unique rows outside the overlap.
+        # on all shared rows (notes/tags still matching) while both exports have unique rows.
         max_k = min(len(cur_fin_seq), len(seg_fin_seq))
         return any(
             cur_fin_seq[-k:] == seg_fin_seq[:k] or seg_fin_seq[-k:] == cur_fin_seq[:k]
@@ -674,6 +679,8 @@ def _solve_unique_max_matching(
             return
 
         if weight + suffix_upper[pos] < best_weight:
+            return
+        if len(best_solutions) >= 2 and weight + suffix_upper[pos] <= best_weight:
             return
 
         out_idx = order[pos]
