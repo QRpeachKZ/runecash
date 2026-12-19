@@ -52,6 +52,9 @@ I64_MAX = (1 << 63) - 1
 _CURRENCY_SYMBOLS_RE = re.compile(r"[\$€£¥₽₫₸₴₺₹₩₪฿₱]")
 _WHITESPACE_SEP_RE = re.compile(r"[\s\u00a0\u202f'_]+")
 _DECIMAL_NUMBER_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$")
+_COMMA_GROUPING_RE = re.compile(r"^[+-]?[1-9]\d{0,2}(?:,\d{3})+$")
+_DOT_GROUPING_RE = re.compile(r"^[+-]?[1-9]\d{0,2}(?:\.\d{3})+$")
+_PLAIN_INT_RE = re.compile(r"^[+-]?\d+$")
 
 
 def minor_units_for(currency: str) -> int:
@@ -82,6 +85,7 @@ def parse_decimal_amount(
     raw: str | int | Decimal,
     *,
     currency: str | None = None,
+    from_excel_numeric_xml: bool = False,
     file_path: Path | str | None = None,
     sheet: str | None = None,
     row: int | None = None,
@@ -157,7 +161,15 @@ def parse_decimal_amount(
             row=row,
         )
 
-    normalized = _normalize_separators(text)
+    normalized = _normalize_separators(
+        text,
+        raw=raw,
+        currency=currency,
+        from_excel_numeric_xml=from_excel_numeric_xml,
+        file_path=file_path,
+        sheet=sheet,
+        row=row,
+    )
     if negative_parens:
         if normalized.startswith("-"):
             raise MigrationError(
@@ -200,9 +212,18 @@ def parse_decimal_amount(
     return dec
 
 
-def _normalize_separators(text: str) -> str:
-    """Normalize thousand/decimal separators without altering scientific notation."""
-    if "e" in text or "E" in text:
+def _normalize_separators(
+    text: str,
+    *,
+    raw: str,
+    currency: str | None = None,
+    from_excel_numeric_xml: bool = False,
+    file_path: Path | str | None = None,
+    sheet: str | None = None,
+    row: int | None = None,
+) -> str:
+    """Normalize thousand/decimal separators without silently rescaling ambiguous amounts."""
+    if from_excel_numeric_xml or "e" in text or "E" in text:
         return text
 
     has_comma = "," in text
@@ -210,22 +231,73 @@ def _normalize_separators(text: str) -> str:
 
     if has_comma and has_dot:
         if text.rfind(",") > text.rfind("."):
-            # European/VN style: 1.234,56 -> 1234.56
+            # European/VN style: 1.234,56 -> 1234.56; validate dot grouping first.
+            int_part = text[: text.rfind(",")]
+            if not (_DOT_GROUPING_RE.match(int_part) or _PLAIN_INT_RE.match(int_part)):
+                raise MigrationError(
+                    f"Malformed thousands grouping in amount {raw!r}",
+                    code="invalid_amount",
+                    file_path=file_path,
+                    sheet=sheet,
+                    row=row,
+                )
             return text.replace(".", "").replace(",", ".")
-        # US/MISA style: 1,234.56 -> 1234.56
+        # US/MISA style: 1,234.56 -> 1234.56; validate comma grouping first.
+        int_part = text[: text.rfind(".")]
+        if not (_COMMA_GROUPING_RE.match(int_part) or _PLAIN_INT_RE.match(int_part)):
+            raise MigrationError(
+                f"Malformed thousands grouping in amount {raw!r}",
+                code="invalid_amount",
+                file_path=file_path,
+                sheet=sheet,
+                row=row,
+            )
         return text.replace(",", "")
 
     if has_comma:
         if text.count(",") > 1:
+            if not _COMMA_GROUPING_RE.match(text):
+                raise MigrationError(
+                    f"Malformed thousands grouping in amount {raw!r}",
+                    code="invalid_amount",
+                    file_path=file_path,
+                    sheet=sheet,
+                    row=row,
+                )
             return text.replace(",", "")
-        _, frac = text.split(",", 1)
-        # Single comma followed by exactly 3 digits is a thousands separator (e.g. 1,500).
-        if len(frac) == 3 and frac.isdigit():
+        int_part, frac = text.split(",", 1)
+        int_digits = int_part.lstrip("+-")
+        looks_like_thousands = (
+            1 <= len(int_digits) <= 3
+            and int_digits.isdigit()
+            and not int_digits.startswith("0")
+            and len(frac) == 3
+            and frac.isdigit()
+        )
+        if looks_like_thousands:
+            if currency is not None and minor_units_for(currency) >= 3:
+                raise MigrationError(
+                    f"Ambiguous comma separator in {currency} amount {raw!r}: "
+                    "cannot distinguish thousands grouping from 3-decimal fractional part; "
+                    "use '.' for decimals or include explicit decimal digits",
+                    code="invalid_amount",
+                    file_path=file_path,
+                    sheet=sheet,
+                    row=row,
+                )
             return text.replace(",", "")
         return text.replace(",", ".")
 
     if has_dot and text.count(".") > 1:
-        # Multiple dots are thousands separators (e.g. 1.000.000).
+        # Multiple dots are thousands separators (e.g. 1.000.000); validate grouping.
+        if not _DOT_GROUPING_RE.match(text):
+            raise MigrationError(
+                f"Malformed thousands grouping in amount {raw!r}",
+                code="invalid_amount",
+                file_path=file_path,
+                sheet=sheet,
+                row=row,
+            )
         return text.replace(".", "")
 
     return text

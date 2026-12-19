@@ -11,12 +11,13 @@ import re
 import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import openpyxl
+from openpyxl.utils.exceptions import InvalidFileException
 
 from mk_to_runecash.errors import MigrationError
 from mk_to_runecash.money import (
@@ -26,6 +27,7 @@ from mk_to_runecash.money import (
     validate_currency,
 )
 from mk_to_runecash.timestamps import (
+    end_of_local_day_utc,
     format_utc_ms,
     parse_mk_date,
     parse_mk_datetime,
@@ -204,12 +206,28 @@ class ParsedSheet:
     total_expense_row: int | None
     opening_balance_at_utc: str | None
     rows: list[RawTransactionRow]  # Ordered chronologically (oldest first)
+    period_end_utc: str | None = None
 
 
 def _normalize_label(val: object) -> str:
     if not isinstance(val, str):
         return ""
     return " ".join(val.strip().rstrip(":").lower().split())
+
+
+MAX_XML_BYTES = 64 * 1024 * 1024
+
+
+def _read_zip_member(zf: zipfile.ZipFile, member: str, xlsx_path: Path) -> bytes:
+    """Read a ZIP member with an explicit uncompressed-size cap (zip-bomb guard)."""
+    info = zf.getinfo(member)
+    if info.file_size > MAX_XML_BYTES:
+        raise MigrationError(
+            f"Workbook XML part {member!r} exceeds {MAX_XML_BYTES} uncompressed bytes",
+            code="invalid_workbook",
+            file_path=xlsx_path,
+        )
+    return zf.read(member)
 
 
 def _extract_raw_numeric_cells(xlsx_path: Path) -> dict[str, dict[str, str]]:
@@ -219,14 +237,16 @@ def _extract_raw_numeric_cells(xlsx_path: Path) -> dict[str, dict[str, str]]:
     """
     result: dict[str, dict[str, str]] = {}
     with zipfile.ZipFile(xlsx_path, "r") as zf:
-        wb_xml = ET.fromstring(zf.read("xl/workbook.xml"))
-        rels_xml = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+        wb_xml = ET.fromstring(_read_zip_member(zf, "xl/workbook.xml", xlsx_path))
+        rels_xml = ET.fromstring(_read_zip_member(zf, "xl/_rels/workbook.xml.rels", xlsx_path))
 
         rel_targets: dict[str, str] = {}
         for rel in rels_xml.findall(f"{{{_PKG_REL_NS}}}Relationship"):
             rid = rel.attrib.get("Id")
             target = rel.attrib.get("Target")
             if rid and target:
+                # Some producers write relationship targets with Windows separators.
+                target = target.replace("\\", "/")
                 if target.startswith("/"):
                     rel_targets[rid] = target.lstrip("/")
                 else:
@@ -246,7 +266,7 @@ def _extract_raw_numeric_cells(xlsx_path: Path) -> dict[str, dict[str, str]]:
                 continue
 
             coords: dict[str, str] = {}
-            ws_xml = ET.fromstring(zf.read(target_path))
+            ws_xml = ET.fromstring(_read_zip_member(zf, target_path, xlsx_path))
             for c_el in ws_xml.iter(f"{{{_MAIN_NS}}}c"):
                 cell_type = c_el.attrib.get("t")
                 # Numeric cells have no `t` attribute or `t="n"`.
@@ -463,6 +483,74 @@ def _is_footer_marker(date_val: object) -> bool:
     return False
 
 
+_TX_DATA_COL_KEYS = ("type", "amount", "income", "expense", "parent_category", "category")
+
+
+def _row_has_transaction_data(ws: Any, row_num: int, col_map: dict[str, int]) -> bool:
+    """True when a row carries values in transaction columns other than Date."""
+    for key in _TX_DATA_COL_KEYS:
+        col = col_map.get(key)
+        if col is None:
+            continue
+        val = ws.cell(row=row_num, column=col).value
+        if val is not None and (not isinstance(val, str) or val.strip()):
+            return True
+    return False
+
+
+def _looks_like_date_value(val: object) -> bool:
+    if isinstance(val, (datetime, date)):
+        return True
+    if isinstance(val, str):
+        return bool(_PERIOD_DATE_RE.search(val.strip()))
+    return False
+
+
+def _require_footer_only_below(
+    ws: Any,
+    first_row: int,
+    last_row: int,
+    col_map: dict[str, int],
+    table_cols: list[int],
+    *,
+    file_path: Path,
+    sheet_name: str,
+) -> None:
+    """Fail loudly when rows beneath the table's blank separator still hold transactions.
+
+    Money Keeper exports end with a blank row followed by service footer text. An
+    interior blank row would otherwise silently drop all trailing history, so any
+    row below the separator that still looks like a transaction (a Date value or
+    populated transaction columns without a footer/summary marker) is an error.
+    """
+    date_col = col_map.get("date")
+    for r in range(first_row, last_row + 1):
+        if _is_row_blank(ws, r, table_cols):
+            continue
+        cells = [ws.cell(row=r, column=c).value for c in table_cols]
+        has_summary_label = any(
+            isinstance(v, str) and _find_summary_key(v) is not None for v in cells
+        )
+        if has_summary_label:
+            continue
+        date_val = ws.cell(row=r, column=date_col).value if date_col else None
+        # Explicit non-empty footer markers (e.g. "Total", "Exported from...") are valid footers.
+        is_named_footer = (
+            isinstance(date_val, str) and bool(date_val.strip()) and _is_footer_marker(date_val)
+        )
+        if is_named_footer:
+            continue
+        if _looks_like_date_value(date_val) or _row_has_transaction_data(ws, r, col_map):
+            raise MigrationError(
+                "Transaction data found below the blank separator row beneath the table; "
+                "interior blank rows are not supported and trailing history would be lost",
+                code="invalid_sheet_structure",
+                file_path=file_path,
+                sheet=sheet_name,
+                row=r,
+            )
+
+
 def _parse_tx_type(
     raw: object,
     *,
@@ -525,22 +613,27 @@ def _parse_tags(
     return unique
 
 
-def _parse_period_opening_utc(
+def _parse_period_bounds_utc(
     summary: dict[str, tuple[Any, int]],
     tz: ZoneInfo | None,
     *,
     file_path: Path,
     sheet_name: str,
-) -> str | None:
+) -> tuple[str | None, str | None]:
     if tz is None or "period" not in summary:
-        return None
+        return None, None
     raw_period_obj, row_num = summary["period"]
     raw_period = raw_period_obj.value if isinstance(raw_period_obj, _CellMoney) else raw_period_obj
-    m = _PERIOD_DATE_RE.search(str(raw_period))
-    if not m:
-        return None
-    day = parse_mk_date(m.group(1), file_path=file_path, sheet=sheet_name, row=row_num)
-    return start_of_local_day_utc(day, tz)
+    matches = _PERIOD_DATE_RE.findall(str(raw_period))
+    if not matches:
+        return None, None
+    start_day = parse_mk_date(matches[0], file_path=file_path, sheet=sheet_name, row=row_num)
+    start_utc = start_of_local_day_utc(start_day, tz)
+    end_utc: str | None = None
+    if len(matches) >= 2:
+        end_day = parse_mk_date(matches[1], file_path=file_path, sheet=sheet_name, row=row_num)
+        end_utc = end_of_local_day_utc(end_day, tz)
+    return start_utc, end_utc
 
 
 def parse_workbook(
@@ -557,8 +650,25 @@ def parse_workbook(
             file_path=xlsx_path,
         )
 
-    raw_nums_by_sheet = _extract_raw_numeric_cells(xlsx_path)
-    wb = openpyxl.load_workbook(xlsx_path, data_only=True)
+    try:
+        raw_nums_by_sheet = _extract_raw_numeric_cells(xlsx_path)
+    except MigrationError:
+        raise
+    except (zipfile.BadZipFile, KeyError, ET.ParseError, OSError) as exc:
+        raise MigrationError(
+            f"Cannot read workbook archive: {exc}",
+            code="invalid_workbook",
+            file_path=xlsx_path,
+        ) from exc
+
+    try:
+        wb = openpyxl.load_workbook(xlsx_path, data_only=True)
+    except (InvalidFileException, zipfile.BadZipFile, KeyError, ET.ParseError, OSError) as exc:
+        raise MigrationError(
+            f"Cannot open workbook: {exc}",
+            code="invalid_workbook",
+            file_path=xlsx_path,
+        ) from exc
     try:
         parsed_sheets: list[ParsedSheet] = []
         for sheet_name in wb.sheetnames:
@@ -602,15 +712,45 @@ def _parse_worksheet(
     table_cols = sorted(col_map.values())
 
     # Identify transaction data row range, stopping at the first blank row or footer marker.
+    # A row with an empty Date cell is a footer only when it carries no transaction data;
+    # otherwise it is a corrupted transaction row and must fail loudly.
     tx_row_numbers: list[int] = []
     footer_start_row = max_row + 1
     for r in range(header_row + 1, max_row + 1):
         if _is_row_blank(ws, r, table_cols):
             footer_start_row = r + 1
+            _require_footer_only_below(
+                ws,
+                r + 1,
+                max_row,
+                col_map,
+                table_cols,
+                file_path=file_path,
+                sheet_name=sheet_name,
+            )
             break
         date_val = ws.cell(row=r, column=col_map["date"]).value
         if _is_footer_marker(date_val):
+            date_is_empty = date_val is None or (isinstance(date_val, str) and not date_val.strip())
+            if date_is_empty and _row_has_transaction_data(ws, r, col_map):
+                raise MigrationError(
+                    "Transaction row is missing its Date value while other transaction "
+                    "cells (type/amount/category) are populated",
+                    code="invalid_timestamp",
+                    file_path=file_path,
+                    sheet=sheet_name,
+                    row=r,
+                )
             footer_start_row = r
+            _require_footer_only_below(
+                ws,
+                r + 1,
+                max_row,
+                col_map,
+                table_cols,
+                file_path=file_path,
+                sheet_name=sheet_name,
+            )
             break
         tx_row_numbers.append(r)
 
@@ -665,7 +805,12 @@ def _parse_worksheet(
         raw_obj, r_num = summary["opening_balance"]
         raw_val, from_xml = _unpack_money(raw_obj)
         dec = parse_decimal_amount(
-            raw_val, currency=currency, file_path=file_path, sheet=sheet_name, row=r_num
+            raw_val,
+            currency=currency,
+            from_excel_numeric_xml=from_xml,
+            file_path=file_path,
+            sheet=sheet_name,
+            row=r_num,
         )
         opening_minor = decimal_to_minor(
             dec,
@@ -691,7 +836,12 @@ def _parse_worksheet(
         raw_val, from_xml = _unpack_money(raw_obj)
         closing_row = r_num
         dec = parse_decimal_amount(
-            raw_val, currency=currency, file_path=file_path, sheet=sheet_name, row=r_num
+            raw_val,
+            currency=currency,
+            from_excel_numeric_xml=from_xml,
+            file_path=file_path,
+            sheet=sheet_name,
+            row=r_num,
         )
         closing_minor = decimal_to_minor(
             dec,
@@ -717,7 +867,12 @@ def _parse_worksheet(
         raw_val, from_xml = _unpack_money(raw_obj)
         total_income_row = r_num
         dec = parse_decimal_amount(
-            raw_val, currency=currency, file_path=file_path, sheet=sheet_name, row=r_num
+            raw_val,
+            currency=currency,
+            from_excel_numeric_xml=from_xml,
+            file_path=file_path,
+            sheet=sheet_name,
+            row=r_num,
         )
         total_income_minor = decimal_to_minor(
             dec,
@@ -735,7 +890,12 @@ def _parse_worksheet(
         raw_val, from_xml = _unpack_money(raw_obj)
         total_expense_row = r_num
         dec = parse_decimal_amount(
-            raw_val, currency=currency, file_path=file_path, sheet=sheet_name, row=r_num
+            raw_val,
+            currency=currency,
+            from_excel_numeric_xml=from_xml,
+            file_path=file_path,
+            sheet=sheet_name,
+            row=r_num,
         )
         total_expense_minor = decimal_to_minor(
             abs(dec),
@@ -775,7 +935,7 @@ def _parse_worksheet(
     else:
         chronological_rows = list(reversed(raw_rows))
 
-    opening_at_utc = _parse_period_opening_utc(
+    opening_at_utc, period_end_utc = _parse_period_bounds_utc(
         summary, tz, file_path=file_path, sheet_name=sheet_name
     )
 
@@ -793,6 +953,7 @@ def _parse_worksheet(
         total_expense_row=total_expense_row,
         opening_balance_at_utc=opening_at_utc,
         rows=chronological_rows,
+        period_end_utc=period_end_utc,
     )
 
 
@@ -872,6 +1033,7 @@ def _parse_transaction_row(
             bal_dec = parse_decimal_amount(
                 bal_raw,
                 currency=currency,
+                from_excel_numeric_xml=bal_money.from_excel_numeric_xml,
                 file_path=file_path,
                 sheet=sheet_name,
                 row=row_num,
@@ -949,7 +1111,12 @@ def _parse_row_type_and_amount(
         amt_cell = ws.cell(row=row_num, column=col_map["amount"])
         amt_money = _raw_money_value(amt_cell, raw_nums)
         amt_dec = parse_decimal_amount(
-            amt_money.value, currency=currency, file_path=file_path, sheet=sheet_name, row=row_num
+            amt_money.value,
+            currency=currency,
+            from_excel_numeric_xml=amt_money.from_excel_numeric_xml,
+            file_path=file_path,
+            sheet=sheet_name,
+            row=row_num,
         )
         if "type" in col_map:
             tx_type = _parse_tx_type(
@@ -1012,7 +1179,12 @@ def _parse_row_type_and_amount(
     exp_minor = 0
     if inc_present:
         inc_dec = parse_decimal_amount(
-            inc_raw, currency=currency, file_path=file_path, sheet=sheet_name, row=row_num
+            inc_raw,
+            currency=currency,
+            from_excel_numeric_xml=inc_money.from_excel_numeric_xml,
+            file_path=file_path,
+            sheet=sheet_name,
+            row=row_num,
         )
         inc_minor = decimal_to_minor(
             inc_dec,
@@ -1026,7 +1198,12 @@ def _parse_row_type_and_amount(
         )
     if exp_present:
         exp_dec = parse_decimal_amount(
-            exp_raw, currency=currency, file_path=file_path, sheet=sheet_name, row=row_num
+            exp_raw,
+            currency=currency,
+            from_excel_numeric_xml=exp_money.from_excel_numeric_xml,
+            file_path=file_path,
+            sheet=sheet_name,
+            row=row_num,
         )
         exp_minor = decimal_to_minor(
             abs(exp_dec),

@@ -162,7 +162,13 @@ def load_category_map(map_path: Path) -> ResolvedCategoryTree:
             file_path=map_path,
         ) from exc
 
-    if not isinstance(data, dict) or data.get("version") != 1:
+    version = data.get("version") if isinstance(data, dict) else None
+    if (
+        not isinstance(data, dict)
+        or not isinstance(version, int)
+        or isinstance(version, bool)
+        or version != 1
+    ):
         raise MigrationError(
             "Category map must be a JSON object with 'version': 1",
             code="invalid_category_map",
@@ -182,8 +188,6 @@ def load_category_map(map_path: Path) -> ResolvedCategoryTree:
     seen_sources: set[tuple[str, str]] = set()
     explicit_parent_kinds: dict[str, set[str]] = {}
     root_visuals: dict[str, tuple[str | None, str | None]] = {}
-    parents_with_children: set[str] = set()
-    all_child_names: set[str] = set()
     children_by_parent: dict[str, dict[str, tuple[str, str | None, str | None]]] = {}
 
     for idx, entry in enumerate(raw_mappings):
@@ -265,11 +269,22 @@ def load_category_map(map_path: Path) -> ResolvedCategoryTree:
         icon = _validate_opt_str(entry.get("icon"), "icon", 64, map_path=map_path, idx=idx)
 
         if child_name is None:
-            explicit_parent_kinds.setdefault(parent_name, set()).add(kind)
+            if parent_kind_explicit is not None:
+                # The map explicitly declares the root's kind; a root used directly
+                # with a differently-kinded child legitimately resolves to 'both'.
+                explicit_parent_kinds.setdefault(parent_name, set()).add(parent_kind_explicit)
+                if parent_kind_explicit != "both" and kind != parent_kind_explicit:
+                    raise MigrationError(
+                        f"Mapping[{idx}] uses root category {parent_name!r} directly with "
+                        f"kind={kind!r}, which conflicts with declared parent_kind="
+                        f"{parent_kind_explicit!r}",
+                        code="category_kind_mismatch",
+                        file_path=map_path,
+                    )
+            else:
+                explicit_parent_kinds.setdefault(parent_name, set()).add(kind)
             root_visuals.setdefault(parent_name, (color, icon))
         else:
-            parents_with_children.add(parent_name)
-            all_child_names.add(child_name)
             child_bucket = children_by_parent.setdefault(parent_name, {})
             if child_name in child_bucket and child_bucket[child_name][0] != kind:
                 raise MigrationError(
@@ -284,17 +299,9 @@ def load_category_map(map_path: Path) -> ResolvedCategoryTree:
             (src_pair, parent_name, child_name, kind, parent_kind_explicit, color, icon)
         )
 
-    # Enforce strict 2-level depth: no name may be both a child and a parent of children.
-    depth_violations = sorted(all_child_names.intersection(parents_with_children))
-    if depth_violations:
-        raise MigrationError(
-            f"Category hierarchy exceeds 2 levels: {depth_violations[0]!r} is used as both "
-            "a child category and a parent category",
-            code="category_depth_exceeded",
-            file_path=map_path,
-        )
-
     # Resolve every root category's kind and verify parent-child kind compatibility.
+    # Depth is enforced structurally (root keyed by parent_name, child keyed by
+    # (parent_name, child_name)) and verified on parent_id links during snapshot validation.
     all_parents = sorted({p for _, p, _, _, _, _, _ in parsed_entries})
     roots: dict[str, tuple[str, str | None, str | None]] = {}
     for parent_name in all_parents:

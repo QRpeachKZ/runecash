@@ -11,6 +11,7 @@ import importlib.util
 import json
 import subprocess
 import sys
+import zipfile
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -831,7 +832,7 @@ def test_negative_unmapped_category_and_invalid_category_tree(tmp_path: Path) ->
     assert "row=8" in res_unmapped.stderr
     assert not out_path.exists()
 
-    # Case 2: 3-level category depth violation (Living -> Food -> Snack)
+    # Case 2: 3-level category depth violation via forbidden 3rd-level key
     deep_map = tmp_path / "deep_map.json"
     deep_map.write_text(
         json.dumps(
@@ -839,17 +840,11 @@ def test_negative_unmapped_category_and_invalid_category_tree(tmp_path: Path) ->
                 "version": 1,
                 "mappings": [
                     {
-                        "source_parent": "A",
-                        "source_category": "B",
-                        "parent": "Living",
-                        "child": "Food",
-                        "kind": "expense",
-                    },
-                    {
                         "source_parent": "Ăn uống",
                         "source_category": "Unmapped Snack",
-                        "parent": "Food",
-                        "child": "Snack",
+                        "parent": "Living",
+                        "child": "Food",
+                        "subchild": "Snack",
                         "kind": "expense",
                     },
                 ],
@@ -869,6 +864,23 @@ def test_negative_unmapped_category_and_invalid_category_tree(tmp_path: Path) ->
     )
     assert res_deep.returncode != 0
     assert "category_depth_exceeded" in res_deep.stderr
+    assert not out_path.exists()
+
+    # Case 2b: Boolean version (True == 1 in Python) must be rejected
+    bool_map = tmp_path / "bool_map.json"
+    bool_map.write_text(json.dumps({"version": True, "mappings": []}), encoding="utf-8")
+    res_bool = _run_cli(
+        "convert",
+        str(xlsx),
+        "--map",
+        str(bool_map),
+        "--tz",
+        "Europe/Moscow",
+        "--out",
+        str(out_path),
+    )
+    assert res_bool.returncode != 0
+    assert "invalid_category_map" in res_bool.stderr
     assert not out_path.exists()
 
     # Case 3: Kind incompatibility (expense transaction mapped to income category)
@@ -989,3 +1001,1038 @@ def test_negative_orphan_transfer_and_excess_precision(tmp_path: Path) -> None:
     assert "invalid_amount" in res_prec.stderr
     assert "Cash USD" in res_prec.stderr
     assert not out_path.exists()
+
+
+def _build_usd_transfer_workbook(
+    path: Path, sheets: list[tuple[str, str, str, list[list[Any]]]]
+) -> Path:
+    """Build a USD workbook of transfer sheets: (title, opening, closing, rows)."""
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+    for title, opening, closing, rows in sheets:
+        ins = [r for r in rows if r[2] in ("Transfer in", "Income")]
+        outs = [r for r in rows if r[2] in ("Transfer out", "Expense")]
+        total_in = str(sum((Decimal(str(r[5])) for r in ins), Decimal("0")))
+        total_out = str(sum((Decimal(str(r[5])) for r in outs), Decimal("0")))
+        _write_mk_sheet(
+            wb.create_sheet(title),
+            account_name=title,
+            currency="USD",
+            period="2/1/2026 - 2/28/2026",
+            opening=opening,
+            total_income=total_in,
+            total_expense=total_out,
+            closing=closing,
+            rows=rows,
+        )
+    wb.save(path)
+    return path
+
+
+def test_e2e_same_minute_transfer_pairing_constraints_and_ambiguity(tmp_path: Path) -> None:
+    """Explicit counterparty names are hard constraints; ambiguity aborts; fees pass."""
+    cat_map = tmp_path / "map.json"
+    cat_map.write_text(json.dumps({"version": 1, "mappings": []}), encoding="utf-8")
+
+    # Case 1: only the second transfer_out names its counterparty. Greedy account-order
+    # pairing would steal Gamma's transfer_in for the first (unnamed) leg.
+    named = _build_usd_transfer_workbook(
+        tmp_path / "named.xlsx",
+        [
+            (
+                "Alpha USD",
+                "20.00",
+                "0.00",
+                [["2/5/2026", "10:00", "Transfer out", "", "", "20.00", "0.00", "", "", ""]],
+            ),
+            (
+                "Beta USD",
+                "20.00",
+                "0.00",
+                [
+                    [
+                        "2/5/2026",
+                        "10:00",
+                        "Transfer out",
+                        "",
+                        "",
+                        "20.00",
+                        "0.00",
+                        "",
+                        "",
+                        "Gamma USD",
+                    ]
+                ],
+            ),
+            (
+                "Gamma USD",
+                "0.00",
+                "20.00",
+                [["2/5/2026", "10:00", "Transfer in", "", "", "20.00", "20.00", "", "", ""]],
+            ),
+            (
+                "Delta USD",
+                "0.00",
+                "20.00",
+                [["2/5/2026", "10:00", "Transfer in", "", "", "20.00", "20.00", "", "", ""]],
+            ),
+        ],
+    )
+    out_named = tmp_path / "named_snapshot.json"
+    res_named = _run_cli(
+        "convert", str(named), "--map", str(cat_map), "--tz", "UTC", "--out", str(out_named)
+    )
+    assert res_named.returncode == 0, res_named.stderr
+    snap = json.loads(out_named.read_text(encoding="utf-8"))
+    name_by_id = {a["id"]: a["name"] for a in snap["accounts"]}
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for t in snap["transactions"]:
+        groups.setdefault(t["transfer_group_id"], []).append(t)
+    assert len(groups) == 2
+    pair_by_out: dict[str, str] = {}
+    for legs in groups.values():
+        out_leg = next(t for t in legs if t["type"] == "transfer_out")
+        in_leg = next(t for t in legs if t["type"] == "transfer_in")
+        pair_by_out[name_by_id[out_leg["account_id"]]] = name_by_id[in_leg["account_id"]]
+    assert pair_by_out == {"Alpha USD": "Delta USD", "Beta USD": "Gamma USD"}
+
+    # Case 2: no counterparty names at all with identical same-minute USD transfers.
+    ambiguous = _build_usd_transfer_workbook(
+        tmp_path / "ambiguous.xlsx",
+        [
+            (
+                "Alpha USD",
+                "20.00",
+                "0.00",
+                [["2/5/2026", "10:00", "Transfer out", "", "", "20.00", "0.00", "", "", ""]],
+            ),
+            (
+                "Beta USD",
+                "20.00",
+                "0.00",
+                [["2/5/2026", "10:00", "Transfer out", "", "", "20.00", "0.00", "", "", ""]],
+            ),
+            (
+                "Gamma USD",
+                "0.00",
+                "20.00",
+                [["2/5/2026", "10:00", "Transfer in", "", "", "20.00", "20.00", "", "", ""]],
+            ),
+            (
+                "Delta USD",
+                "0.00",
+                "20.00",
+                [["2/5/2026", "10:00", "Transfer in", "", "", "20.00", "20.00", "", "", ""]],
+            ),
+        ],
+    )
+    out_amb = tmp_path / "ambiguous_snapshot.json"
+    res_amb = _run_cli(
+        "convert", str(ambiguous), "--map", str(cat_map), "--tz", "UTC", "--out", str(out_amb)
+    )
+    assert res_amb.returncode != 0
+    assert "invalid_transfer" in res_amb.stderr
+    assert "Ambiguous transfer pairing" in res_amb.stderr
+    assert not out_amb.exists()
+
+    # Case 3: same-currency fee transfer (21.00 out, 20.00 in) on an explicit link.
+    fee = _build_usd_transfer_workbook(
+        tmp_path / "fee.xlsx",
+        [
+            (
+                "Alpha USD",
+                "21.00",
+                "0.00",
+                [
+                    [
+                        "2/5/2026",
+                        "10:00",
+                        "Transfer out",
+                        "",
+                        "",
+                        "21.00",
+                        "0.00",
+                        "",
+                        "",
+                        "Beta USD",
+                    ]
+                ],
+            ),
+            (
+                "Beta USD",
+                "0.00",
+                "20.00",
+                [
+                    [
+                        "2/5/2026",
+                        "10:00",
+                        "Transfer in",
+                        "",
+                        "",
+                        "20.00",
+                        "20.00",
+                        "",
+                        "",
+                        "Alpha USD",
+                    ]
+                ],
+            ),
+        ],
+    )
+    out_fee = tmp_path / "fee_snapshot.json"
+    res_fee = _run_cli(
+        "convert", str(fee), "--map", str(cat_map), "--tz", "UTC", "--out", str(out_fee)
+    )
+    assert res_fee.returncode == 0, res_fee.stderr
+    snap_fee = json.loads(out_fee.read_text(encoding="utf-8"))
+    transfer_txs = snap_fee["transactions"]
+    assert {t["amount_minor"] for t in transfer_txs} == {2100, 2000}
+    assert len({t["transfer_group_id"] for t in transfer_txs}) == 1
+
+
+def test_negative_malformed_separators_and_ambiguous_grouping(tmp_path: Path) -> None:
+    cat_map = tmp_path / "map.json"
+    cat_map.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "mappings": [
+                    {
+                        "source_parent": "Food",
+                        "source_category": "Coffee",
+                        "parent": "Food",
+                        "child": "Coffee",
+                        "kind": "expense",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def build(name: str, currency: str, opening: str, expense: str, closing: str) -> Path:
+        xlsx = tmp_path / name
+        wb = openpyxl.Workbook()
+        _write_mk_sheet(
+            wb.active,
+            account_name="Wallet",
+            currency=currency,
+            period="1/1/2026 - 1/31/2026",
+            opening=opening,
+            total_income="0",
+            total_expense=expense,
+            closing=closing,
+            rows=[
+                [
+                    "1/10/2026",
+                    "10:00",
+                    "Expense",
+                    "Food",
+                    "Coffee",
+                    expense,
+                    closing,
+                    "Coffee",
+                    "",
+                    "",
+                ],
+            ],
+        )
+        wb.save(xlsx)
+        return xlsx
+
+    # Positive: BHD comma decimals with 3 minor units (0,500 -> 0.500 -> 500 minor).
+    bhd = build("bhd.xlsx", "BHD", "0,500", "0,125", "0,375")
+    out_bhd = tmp_path / "bhd_snapshot.json"
+    res_bhd = _run_cli(
+        "convert", str(bhd), "--map", str(cat_map), "--tz", "UTC", "--out", str(out_bhd)
+    )
+    assert res_bhd.returncode == 0, res_bhd.stderr
+    snap = json.loads(out_bhd.read_text(encoding="utf-8"))
+    assert snap["accounts"][0]["currency"] == "BHD"
+    assert snap["accounts"][0]["opening_balance_minor"] == 500
+    assert snap["transactions"][0]["amount_minor"] == 125
+    balances = validate_snapshot_v1(snap, require_migration_rules=True)
+    assert balances[snap["accounts"][0]["id"]] == 375
+
+    # Negative: malformed grouping and ambiguous comma forms must abort, not rescale.
+    for name, currency, opening, expense, closing in (
+        ("mcomma.xlsx", "USD", "1,234.56", "1,234,56", "1,234.56"),
+        ("mdot.xlsx", "USD", "123.45", "1.23.45", "123.45"),
+        ("subcent.xlsx", "USD", "0.50", "0,125", "0.50"),
+        ("kwd_amb.xlsx", "KWD", "12,500", "0,125", "12,500"),
+    ):
+        bad = build(name, currency, opening, expense, closing)
+        out_bad = tmp_path / f"{name}.json"
+        res_bad = _run_cli(
+            "convert", str(bad), "--map", str(cat_map), "--tz", "UTC", "--out", str(out_bad)
+        )
+        assert res_bad.returncode != 0, f"{name} should fail: {res_bad.stdout}"
+        assert "invalid_amount" in res_bad.stderr
+        assert not out_bad.exists()
+        if name.startswith("kwd"):
+            assert "Ambiguous comma separator" in res_bad.stderr
+
+
+def test_negative_interior_blank_row_and_missing_date_fail_loudly(tmp_path: Path) -> None:
+    cat_map = tmp_path / "map.json"
+    cat_map.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "mappings": [
+                    {
+                        "source_parent": "Food",
+                        "source_category": "Coffee",
+                        "parent": "Food",
+                        "child": "Coffee",
+                        "kind": "expense",
+                    },
+                    {
+                        "source_parent": "Food",
+                        "source_category": "Lunch",
+                        "parent": "Food",
+                        "child": "Lunch",
+                        "kind": "expense",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Interior blank row: transaction rows below the blank separator would be lost.
+    xlsx = tmp_path / "interior_blank.xlsx"
+    wb = openpyxl.Workbook()
+    _write_mk_sheet(
+        wb.active,
+        account_name="Wallet RUB",
+        currency="RUB",
+        period="1/1/2026 - 1/31/2026",
+        opening="100.00",
+        total_income="0.00",
+        total_expense="30.00",
+        closing="70.00",
+        rows=[
+            ["1/20/2026", "11:00", "Expense", "Food", "Lunch", "20.00", "70.00", "", "", ""],
+            [],
+            ["1/10/2026", "10:00", "Expense", "Food", "Coffee", "10.00", "90.00", "", "", ""],
+        ],
+    )
+    wb.save(xlsx)
+    out = tmp_path / "out.json"
+    res = _run_cli("convert", str(xlsx), "--map", str(cat_map), "--tz", "UTC", "--out", str(out))
+    assert res.returncode != 0
+    assert "invalid_sheet_structure" in res.stderr
+    assert "row=10" in res.stderr
+    assert not out.exists()
+
+    # Missing Date with populated transaction cells must abort with the row number.
+    xlsx2 = tmp_path / "missing_date.xlsx"
+    wb2 = openpyxl.Workbook()
+    _write_mk_sheet(
+        wb2.active,
+        account_name="Wallet RUB",
+        currency="RUB",
+        period="1/1/2026 - 1/31/2026",
+        opening="100.00",
+        total_income="0.00",
+        total_expense="20.00",
+        closing="80.00",
+        rows=[
+            ["", "10:00", "Expense", "Food", "Coffee", "20.00", "80.00", "Coffee", "", ""],
+        ],
+    )
+    wb2.save(xlsx2)
+    out2 = tmp_path / "out2.json"
+    res2 = _run_cli("convert", str(xlsx2), "--map", str(cat_map), "--tz", "UTC", "--out", str(out2))
+    assert res2.returncode != 0
+    assert "invalid_timestamp" in res2.stderr
+    assert "row=8" in res2.stderr
+    assert not out2.exists()
+
+
+def test_negative_and_positive_empty_export_balance_checkpoint(tmp_path: Path) -> None:
+    cat_map = tmp_path / "map.json"
+    cat_map.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "mappings": [
+                    {
+                        "source_parent": "Food",
+                        "source_category": "Coffee",
+                        "parent": "Food",
+                        "child": "Coffee",
+                        "kind": "expense",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    jan = tmp_path / "jan.xlsx"
+    wb = openpyxl.Workbook()
+    _write_mk_sheet(
+        wb.active,
+        account_name="Cards RUB",
+        currency="RUB",
+        period="1/1/2026 - 1/31/2026",
+        opening="100.00",
+        total_income="0.00",
+        total_expense="20.00",
+        closing="80.00",
+        rows=[
+            ["1/10/2026", "10:00", "Expense", "Food", "Coffee", "20.00", "80.00", "", "", ""],
+        ],
+    )
+    wb.save(jan)
+
+    def build_empty(name: str, balance: str) -> Path:
+        xlsx = tmp_path / name
+        wb = openpyxl.Workbook()
+        _write_mk_sheet(
+            wb.active,
+            account_name="Cards RUB",
+            currency="RUB",
+            period="3/1/2026 - 3/31/2026",
+            opening=balance,
+            total_income="0.00",
+            total_expense="0.00",
+            closing=balance,
+            rows=[],
+        )
+        wb.save(xlsx)
+        return xlsx
+
+    # Later empty export disagreeing with the merged balance -> abort loudly.
+    mar_bad = build_empty("mar_bad.xlsx", "70.00")
+    out_bad = tmp_path / "bad.json"
+    res_bad = _run_cli(
+        "convert",
+        str(jan),
+        str(mar_bad),
+        "--map",
+        str(cat_map),
+        "--tz",
+        "UTC",
+        "--out",
+        str(out_bad),
+    )
+    assert res_bad.returncode != 0
+    assert "balance_mismatch" in res_bad.stderr
+    assert "Cards RUB" in res_bad.stderr
+    assert not out_bad.exists()
+
+    # Consistent later empty export merges cleanly as a balance checkpoint.
+    mar_good = build_empty("mar_good.xlsx", "80.00")
+    out_good = tmp_path / "good.json"
+    res_good = _run_cli(
+        "convert",
+        str(jan),
+        str(mar_good),
+        "--map",
+        str(cat_map),
+        "--tz",
+        "UTC",
+        "--out",
+        str(out_good),
+    )
+    assert res_good.returncode == 0, res_good.stderr
+    snap = json.loads(out_good.read_text(encoding="utf-8"))
+    assert len(snap["transactions"]) == 1
+    balances = validate_snapshot_v1(snap, require_migration_rules=True)
+    assert balances[snap["accounts"][0]["id"]] == 8000
+
+
+def test_negative_dst_ambiguous_and_nonexistent_local_times(tmp_path: Path) -> None:
+    cat_map = tmp_path / "map.json"
+    cat_map.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "mappings": [
+                    {
+                        "source_parent": "Food",
+                        "source_category": "Coffee",
+                        "parent": "Food",
+                        "child": "Coffee",
+                        "kind": "expense",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def build(name: str, date: str, time_str: str) -> Path:
+        xlsx = tmp_path / name
+        wb = openpyxl.Workbook()
+        _write_mk_sheet(
+            wb.active,
+            account_name="Wallet USD",
+            currency="USD",
+            period="1/1/2025 - 12/31/2025",
+            opening="100.00",
+            total_income="0.00",
+            total_expense="20.00",
+            closing="80.00",
+            rows=[
+                [date, time_str, "Expense", "Food", "Coffee", "20.00", "80.00", "", "", ""],
+            ],
+        )
+        wb.save(xlsx)
+        return xlsx
+
+    # America/New_York fell back on 2025-11-02: 01:30 local happened twice.
+    amb = build("amb.xlsx", "11/2/2025", "01:30")
+    out1 = tmp_path / "out1.json"
+    res1 = _run_cli(
+        "convert", str(amb), "--map", str(cat_map), "--tz", "America/New_York", "--out", str(out1)
+    )
+    assert res1.returncode != 0
+    assert "ambiguous_timestamp" in res1.stderr
+    assert not out1.exists()
+
+    # America/New_York sprang forward on 2025-03-09: 02:30 local never happened.
+    gap = build("gap.xlsx", "3/9/2025", "02:30")
+    out2 = tmp_path / "out2.json"
+    res2 = _run_cli(
+        "convert", str(gap), "--map", str(cat_map), "--tz", "America/New_York", "--out", str(out2)
+    )
+    assert res2.returncode != 0
+    assert "invalid_timestamp" in res2.stderr
+    assert "ambiguous_timestamp" not in res2.stderr
+    assert not out2.exists()
+
+
+def test_negative_out_path_overwriting_inputs_refused(tmp_path: Path) -> None:
+    file1, _file2 = _build_overlapping_workbooks(tmp_path)
+    cat_map = tmp_path / "category_map.json"
+    cat_map.write_text(json.dumps({"version": 1, "mappings": []}), encoding="utf-8")
+    map_before = cat_map.read_text(encoding="utf-8")
+
+    res_map = _run_cli(
+        "convert", str(file1), "--map", str(cat_map), "--tz", "UTC", "--out", str(cat_map)
+    )
+    assert res_map.returncode != 0
+    assert "invalid_args" in res_map.stderr
+    assert cat_map.read_text(encoding="utf-8") == map_before
+
+    res_input = _run_cli("extract-categories", str(file1), "--out", str(file1))
+    assert res_input.returncode != 0
+    assert "invalid_args" in res_input.stderr
+    # The input workbook must still be a valid xlsx (not overwritten by JSON).
+    wb = openpyxl.load_workbook(file1, data_only=True)
+    assert wb.sheetnames == ["Cards RUB", "Cash USD", "VND Wallet"]
+    wb.close()
+
+
+def test_negative_corrupt_workbooks_rejected(tmp_path: Path) -> None:
+    out = tmp_path / "out.json"
+
+    garbage = tmp_path / "garbage.xlsx"
+    garbage.write_bytes(b"this is definitely not a zip archive")
+    res1 = _run_cli("extract-categories", str(garbage), "--out", str(out))
+    assert res1.returncode != 0
+    assert "invalid_workbook" in res1.stderr
+    assert not out.exists()
+
+    zip_only = tmp_path / "zip_only.xlsx"
+    with zipfile.ZipFile(zip_only, "w") as zf:
+        zf.writestr("junk.txt", "not an xlsx workbook")
+    res2 = _run_cli("extract-categories", str(zip_only), "--out", str(out))
+    assert res2.returncode != 0
+    assert "invalid_workbook" in res2.stderr
+    assert not out.exists()
+
+
+def test_e2e_mid_minute_split_exports_merge_without_overlap(tmp_path: Path) -> None:
+    """Two exports splitting mid-minute (equal boundary timestamp) must merge."""
+    cat_map = tmp_path / "map.json"
+    cat_map.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "mappings": [
+                    {
+                        "source_parent": "",
+                        "source_category": "Salary",
+                        "parent": "Salary",
+                        "child": None,
+                        "kind": "income",
+                    },
+                    {
+                        "source_parent": "",
+                        "source_category": "Bonus",
+                        "parent": "Bonus",
+                        "child": None,
+                        "kind": "income",
+                    },
+                    {
+                        "source_parent": "Food",
+                        "source_category": "Coffee",
+                        "parent": "Food",
+                        "child": "Coffee",
+                        "kind": "expense",
+                    },
+                    {
+                        "source_parent": "Food",
+                        "source_category": "Tea",
+                        "parent": "Food",
+                        "child": "Tea",
+                        "kind": "expense",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    part1 = tmp_path / "part1.xlsx"
+    wb1 = openpyxl.Workbook()
+    _write_mk_sheet(
+        wb1.active,
+        account_name="Cards RUB",
+        currency="RUB",
+        period="1/1/2026 - 2/10/2026",
+        opening="1000.00",
+        total_income="100.00",
+        total_expense="30.00",
+        closing="1070.00",
+        rows=[
+            ["2/10/2026", "14:00", "Expense", "Food", "Coffee", "30.00", "1070.00", "", "", ""],
+            ["1/5/2026", "09:00", "Income", "", "Salary", "100.00", "1100.00", "", "", ""],
+        ],
+    )
+    wb1.save(part1)
+
+    part2 = tmp_path / "part2.xlsx"
+    wb2 = openpyxl.Workbook()
+    _write_mk_sheet(
+        wb2.active,
+        account_name="Cards RUB",
+        currency="RUB",
+        period="2/10/2026 - 2/28/2026",
+        opening="1070.00",
+        total_income="50.00",
+        total_expense="20.00",
+        closing="1100.00",
+        rows=[
+            ["2/20/2026", "12:00", "Income", "", "Bonus", "50.00", "1100.00", "", "", ""],
+            ["2/10/2026", "14:00", "Expense", "Food", "Tea", "20.00", "1050.00", "", "", ""],
+        ],
+    )
+    wb2.save(part2)
+
+    out = tmp_path / "out.json"
+    res = _run_cli(
+        "convert", str(part1), str(part2), "--map", str(cat_map), "--tz", "UTC", "--out", str(out)
+    )
+    assert res.returncode == 0, res.stderr
+    snap = json.loads(out.read_text(encoding="utf-8"))
+    assert len(snap["transactions"]) == 4
+    same_minute = [
+        t for t in snap["transactions"] if t["occurred_at"] == "2026-02-10T14:00:00.000Z"
+    ]
+    assert sorted(t["amount_minor"] for t in same_minute) == [2000, 3000]
+    balances = validate_snapshot_v1(snap, require_migration_rules=True)
+    assert balances[snap["accounts"][0]["id"]] == 110000
+
+
+def test_e2e_extract_categories_roundtrip_mixed_kind_root(tmp_path: Path) -> None:
+    """The generated category draft must be accepted by convert as-is (round-trip)."""
+    xlsx = tmp_path / "wallet.xlsx"
+    wb = openpyxl.Workbook()
+    _write_mk_sheet(
+        wb.active,
+        account_name="Wallet RUB",
+        currency="RUB",
+        period="1/1/2026 - 1/31/2026",
+        opening="0.00",
+        total_income="100.00",
+        total_expense="20.00",
+        closing="80.00",
+        rows=[
+            ["1/10/2026", "10:00", "Expense", "Investments", "Fees", "20.00", "80.00", "", "", ""],
+            ["1/5/2026", "09:00", "Income", "", "Investments", "100.00", "100.00", "", "", ""],
+        ],
+    )
+    wb.save(xlsx)
+
+    draft_path = tmp_path / "draft_map.json"
+    res_extract = _run_cli("extract-categories", str(xlsx), "--out", str(draft_path))
+    assert res_extract.returncode == 0, res_extract.stderr
+    draft = json.loads(draft_path.read_text(encoding="utf-8"))
+    assert len(draft["mappings"]) == 2
+
+    # Root used directly (income) and also carrying an expense child -> parent 'both'.
+    out = tmp_path / "out.json"
+    res = _run_cli("convert", str(xlsx), "--map", str(draft_path), "--tz", "UTC", "--out", str(out))
+    assert res.returncode == 0, res.stderr
+    snap = json.loads(out.read_text(encoding="utf-8"))
+
+    roots = {c["name"]: c for c in snap["categories"] if c["parent_id"] is None}
+    children = {c["name"]: c for c in snap["categories"] if c["parent_id"] is not None}
+    assert roots["Investments"]["kind"] == "both"
+    assert children["Fees"]["kind"] == "expense"
+    assert children["Fees"]["parent_id"] == roots["Investments"]["id"]
+
+    income_tx = next(t for t in snap["transactions"] if t["type"] == "income")
+    expense_tx = next(t for t in snap["transactions"] if t["type"] == "expense")
+    assert income_tx["category_id"] == roots["Investments"]["id"]
+    assert expense_tx["category_id"] == children["Fees"]["id"]
+
+
+def test_negative_edited_overlap_zero_net_rejected(tmp_path: Path) -> None:
+    """Re-exporting the same period with an edited note and 0 net change must not duplicate."""
+    cat_map = tmp_path / "map.json"
+    cat_map.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "mappings": [
+                    {
+                        "source_parent": "",
+                        "source_category": "Refund",
+                        "parent": "Refund",
+                        "child": None,
+                        "kind": "income",
+                    },
+                    {
+                        "source_parent": "Food",
+                        "source_category": "Lunch",
+                        "parent": "Food",
+                        "child": "Lunch",
+                        "kind": "expense",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def build(name: str, income_note: str) -> Path:
+        xlsx = tmp_path / name
+        wb = openpyxl.Workbook()
+        _write_mk_sheet(
+            wb.active,
+            account_name="Wallet USD",
+            currency="USD",
+            period="2/1/2026 - 2/28/2026",
+            opening="100.00",
+            total_income="20.00",
+            total_expense="20.00",
+            closing="100.00",
+            rows=[
+                [
+                    "2/10/2026",
+                    "14:00",
+                    "Expense",
+                    "Food",
+                    "Lunch",
+                    "20.00",
+                    "100.00",
+                    "Lunch",
+                    "",
+                    "",
+                ],
+                [
+                    "2/10/2026",
+                    "14:00",
+                    "Income",
+                    "",
+                    "Refund",
+                    "20.00",
+                    "120.00",
+                    income_note,
+                    "",
+                    "",
+                ],
+            ],
+        )
+        wb.save(xlsx)
+        return xlsx
+
+    f1 = build("feb_v1.xlsx", "Original note")
+    f2 = build("feb_v2.xlsx", "Edited note")
+    out = tmp_path / "dup.json"
+    res = _run_cli(
+        "convert", str(f1), str(f2), "--map", str(cat_map), "--tz", "UTC", "--out", str(out)
+    )
+    assert res.returncode != 0
+    assert "overlap_conflict" in res.stderr
+    assert not out.exists()
+
+
+def test_e2e_homonymous_two_level_categories_allowed(tmp_path: Path) -> None:
+    """A child category sharing a name with a separate root is a valid 2-level tree."""
+    xlsx = tmp_path / "homonymous.xlsx"
+    wb = openpyxl.Workbook()
+    _write_mk_sheet(
+        wb.active,
+        account_name="Wallet USD",
+        currency="USD",
+        period="1/1/2026 - 1/31/2026",
+        opening="500.00",
+        total_income="0.00",
+        total_expense="150.00",
+        closing="350.00",
+        rows=[
+            ["1/15/2026", "12:00", "Expense", "Travel", "Flights", "100.00", "350.00", "", "", ""],
+            ["1/10/2026", "09:00", "Expense", "Work", "Travel", "50.00", "450.00", "", "", ""],
+        ],
+    )
+    wb.save(xlsx)
+
+    cat_map = tmp_path / "map.json"
+    cat_map.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "mappings": [
+                    {
+                        "source_parent": "Work",
+                        "source_category": "Travel",
+                        "parent": "Work",
+                        "child": "Travel",
+                        "kind": "expense",
+                    },
+                    {
+                        "source_parent": "Travel",
+                        "source_category": "Flights",
+                        "parent": "Travel",
+                        "child": "Flights",
+                        "kind": "expense",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out = tmp_path / "homonymous.json"
+    res = _run_cli("convert", str(xlsx), "--map", str(cat_map), "--tz", "UTC", "--out", str(out))
+    assert res.returncode == 0, res.stderr
+    snap = json.loads(out.read_text(encoding="utf-8"))
+    validate_snapshot_v1(snap, require_migration_rules=True)
+    contracts_mod = _load_repo_contract_validator()
+    assert contracts_mod.validate_snapshot(snap) is None
+
+    roots = {c["name"]: c["id"] for c in snap["categories"] if c["parent_id"] is None}
+    children = {
+        (c["parent_id"], c["name"]): c["id"]
+        for c in snap["categories"]
+        if c["parent_id"] is not None
+    }
+    assert set(roots) == {"Travel", "Work"}
+    assert (roots["Work"], "Travel") in children
+    assert (roots["Travel"], "Flights") in children
+    assert children[(roots["Work"], "Travel")] != roots["Travel"]
+
+
+def test_e2e_mid_minute_split_shorter_earlier_export_and_prefix_overlap(tmp_path: Path) -> None:
+    """When earlier export is shorter than later export within the same minute, merge cleanly."""
+    cat_map = tmp_path / "map.json"
+    cat_map.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "mappings": [
+                    {
+                        "source_parent": "Food",
+                        "source_category": "Coffee",
+                        "parent": "Food",
+                        "child": "Coffee",
+                        "kind": "expense",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Case A: prefix-overlap where earlier (len=2) < later (len=3), all in minute 14:00.
+    f_early = tmp_path / "early_overlap.xlsx"
+    wb1 = openpyxl.Workbook()
+    _write_mk_sheet(
+        wb1.active,
+        account_name="Wallet RUB",
+        currency="RUB",
+        period="2/10/2026 - 2/10/2026",
+        opening="120.00",
+        total_income="0.00",
+        total_expense="40.00",
+        closing="80.00",
+        rows=[
+            ["2/10/2026", "14:00", "Expense", "Food", "Coffee", "20.00", "80.00", "tx1", "", ""],
+            ["2/10/2026", "14:00", "Expense", "Food", "Coffee", "20.00", "100.00", "tx0", "", ""],
+        ],
+    )
+    wb1.save(f_early)
+
+    f_late = tmp_path / "late_overlap.xlsx"
+    wb2 = openpyxl.Workbook()
+    _write_mk_sheet(
+        wb2.active,
+        account_name="Wallet RUB",
+        currency="RUB",
+        period="2/10/2026 - 2/10/2026",
+        opening="100.00",
+        total_income="0.00",
+        total_expense="50.00",
+        closing="50.00",
+        rows=[
+            ["2/10/2026", "14:00", "Expense", "Food", "Coffee", "10.00", "50.00", "tx3", "", ""],
+            ["2/10/2026", "14:00", "Expense", "Food", "Coffee", "20.00", "60.00", "tx2", "", ""],
+            ["2/10/2026", "14:00", "Expense", "Food", "Coffee", "20.00", "80.00", "tx1", "", ""],
+        ],
+    )
+    wb2.save(f_late)
+
+    out_a = tmp_path / "prefix_overlap.json"
+    res_a = _run_cli(
+        "convert",
+        str(f_early),
+        str(f_late),
+        "--map",
+        str(cat_map),
+        "--tz",
+        "UTC",
+        "--out",
+        str(out_a),
+    )
+    assert res_a.returncode == 0, res_a.stderr
+    snap_a = json.loads(out_a.read_text(encoding="utf-8"))
+    assert [t["note"] for t in snap_a["transactions"]] == ["tx0", "tx1", "tx2", "tx3"]
+    balances_a = validate_snapshot_v1(snap_a, require_migration_rules=True)
+    assert balances_a[snap_a["accounts"][0]["id"]] == 5000
+
+    # Case B: zero-overlap mid-minute split where earlier (len=1) < later (len=2).
+    f_early_z = tmp_path / "early_zero.xlsx"
+    wb3 = openpyxl.Workbook()
+    _write_mk_sheet(
+        wb3.active,
+        account_name="Wallet RUB",
+        currency="RUB",
+        period="2/10/2026 - 2/10/2026",
+        opening="120.00",
+        total_income="0.00",
+        total_expense="20.00",
+        closing="100.00",
+        rows=[
+            ["2/10/2026", "14:00", "Expense", "Food", "Coffee", "20.00", "100.00", "tx0", "", ""],
+        ],
+    )
+    wb3.save(f_early_z)
+
+    f_late_z = tmp_path / "late_zero.xlsx"
+    wb4 = openpyxl.Workbook()
+    _write_mk_sheet(
+        wb4.active,
+        account_name="Wallet RUB",
+        currency="RUB",
+        period="2/10/2026 - 2/10/2026",
+        opening="100.00",
+        total_income="0.00",
+        total_expense="40.00",
+        closing="60.00",
+        rows=[
+            ["2/10/2026", "14:00", "Expense", "Food", "Coffee", "20.00", "60.00", "tx2", "", ""],
+            ["2/10/2026", "14:00", "Expense", "Food", "Coffee", "20.00", "80.00", "tx1", "", ""],
+        ],
+    )
+    wb4.save(f_late_z)
+
+    out_b = tmp_path / "zero_prepend.json"
+    res_b = _run_cli(
+        "convert",
+        str(f_early_z),
+        str(f_late_z),
+        "--map",
+        str(cat_map),
+        "--tz",
+        "UTC",
+        "--out",
+        str(out_b),
+    )
+    assert res_b.returncode == 0, res_b.stderr
+    snap_b = json.loads(out_b.read_text(encoding="utf-8"))
+    assert [t["note"] for t in snap_b["transactions"]] == ["tx0", "tx1", "tx2"]
+    balances_b = validate_snapshot_v1(snap_b, require_migration_rules=True)
+    assert balances_b[snap_b["accounts"][0]["id"]] == 6000
+
+
+def test_negative_excel_midnight_datetime_without_time_and_bool_schema_version(
+    tmp_path: Path,
+) -> None:
+    """Native Excel midnight datetime with empty Time fails; bool schema_version rejected."""
+    from datetime import datetime as dt_cls
+
+    import pytest
+
+    from mk_to_runecash.errors import MigrationError
+
+    xlsx = tmp_path / "midnight_no_time.xlsx"
+    wb = openpyxl.Workbook()
+    _write_mk_sheet(
+        wb.active,
+        account_name="Wallet USD",
+        currency="USD",
+        period="1/1/2026 - 1/31/2026",
+        opening="100.00",
+        total_income="0.00",
+        total_expense="10.00",
+        closing="90.00",
+        rows=[
+            [
+                dt_cls(2026, 1, 10, 0, 0),
+                None,
+                "Expense",
+                "Food",
+                "Coffee",
+                "10.00",
+                "90.00",
+                "",
+                "",
+                "",
+            ],
+        ],
+    )
+    wb.save(xlsx)
+
+    cat_map = tmp_path / "map.json"
+    cat_map.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "mappings": [
+                    {
+                        "source_parent": "Food",
+                        "source_category": "Coffee",
+                        "parent": "Food",
+                        "child": "Coffee",
+                        "kind": "expense",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out = tmp_path / "out.json"
+    res = _run_cli("convert", str(xlsx), "--map", str(cat_map), "--tz", "UTC", "--out", str(out))
+    assert res.returncode != 0
+    assert "invalid_timestamp" in res.stderr
+    assert "row=8" in res.stderr
+    assert not out.exists()
+
+    with pytest.raises(MigrationError, match="unsupported_schema_version"):
+        validate_snapshot_v1(
+            {
+                "schema_version": True,
+                "exported_at": "2026-12-19T12:00:00.000Z",
+                "source": "mk_to_runecash",
+                "accounts": [],
+                "categories": [],
+                "transactions": [],
+            }
+        )

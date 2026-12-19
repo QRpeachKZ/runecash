@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -73,18 +74,36 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _ensure_out_not_input(out_path: Path, protected_paths: list[Path]) -> None:
+    """Refuse to overwrite any input workbook or category map file."""
+    out_resolved = out_path.resolve()
+    out_exists = out_path.exists()
+    for src in protected_paths:
+        if src.resolve() == out_resolved or (
+            out_exists and src.exists() and os.path.samefile(out_path, src)
+        ):
+            raise MigrationError(
+                f"Refusing to overwrite input file {src} with --out {out_path}; "
+                "choose a separate output path",
+                code="invalid_args",
+                file_path=out_path,
+            )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
     try:
         if args.command == "extract-categories":
+            _ensure_out_not_input(args.out, list(args.inputs))
             draft = extract_category_draft(args.inputs)
             write_json_atomic(draft, args.out)
             print(f"Extracted {len(draft['mappings'])} unique category pairs -> {args.out}")
             return 0
 
         if args.command == "convert":
+            _ensure_out_not_input(args.out, [*args.inputs, args.category_map])
             result = convert_workbooks(
                 args.inputs,
                 category_map_path=args.category_map,

@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 from mk_to_runecash.category_map import ResolvedCategoryTree, load_category_map
 from mk_to_runecash.errors import MigrationError
 from mk_to_runecash.timestamps import (
+    end_of_local_day_utc,
     is_valid_utc_ms_timestamp,
     load_timezone,
     now_utc_ms,
@@ -135,6 +136,99 @@ def _is_contiguous_subsequence(
     return any(haystack[i : i + n] == needle for i in range(len(haystack) - n + 1))
 
 
+def _verify_empty_sheet_checkpoint(
+    account_name: str,
+    empty_seg: ParsedSheet,
+    *,
+    merged_opening: int,
+    merged_closing: int,
+    merged_rows: list[RawTransactionRow],
+) -> None:
+    """Verify an empty worksheet's balance agrees with the merged ledger history.
+
+    Empty (zero-row) worksheets act as balance checkpoints: a later export that
+    reports a different balance than the merged history exposes a missing
+    intervening export, and an empty sheet overlapping merged transactions
+    exposes contradictory inputs.
+    """
+    bal = empty_seg.opening_balance_minor
+    row_ref = empty_seg.closing_balance_row or 1
+    p_start = empty_seg.opening_balance_at_utc
+    p_end = empty_seg.period_end_utc
+
+    if not merged_rows:
+        return
+
+    first_tx_ts = merged_rows[0].occurred_at_utc
+    last_tx_ts = merged_rows[-1].occurred_at_utc
+
+    if p_start is not None and p_start > last_tx_ts:
+        if bal != merged_closing:
+            raise MigrationError(
+                f"Empty worksheet balance mismatch for account {account_name!r}: "
+                f"merged history ends at {merged_closing}, but a later empty export "
+                f"reports {bal} (an intervening export is probably missing)",
+                code="balance_mismatch",
+                file_path=empty_seg.file_path,
+                sheet=empty_seg.sheet_name,
+                row=row_ref,
+            )
+        return
+
+    if p_end is not None and p_end < first_tx_ts:
+        if bal != merged_opening:
+            raise MigrationError(
+                f"Empty worksheet balance mismatch for account {account_name!r}: "
+                f"an earlier empty export reports {bal}, but merged history opens at "
+                f"{merged_opening} (an intervening export is probably missing)",
+                code="balance_mismatch",
+                file_path=empty_seg.file_path,
+                sheet=empty_seg.sheet_name,
+                row=row_ref,
+            )
+        return
+
+    if p_start is not None and p_end is not None:
+        in_period = [r for r in merged_rows if p_start <= r.occurred_at_utc <= p_end]
+        if in_period:
+            raise MigrationError(
+                f"Empty worksheet for account {account_name!r} claims zero transactions "
+                f"during {p_start}..{p_end}, but another export has {len(in_period)} "
+                "transaction(s) in that period",
+                code="overlap_conflict",
+                file_path=empty_seg.file_path,
+                sheet=empty_seg.sheet_name,
+                row=row_ref,
+            )
+        expected_bal = merged_opening
+        for r in merged_rows:
+            if r.occurred_at_utc < p_start:
+                expected_bal = r.computed_balance_minor
+            else:
+                break
+        if bal != expected_bal:
+            raise MigrationError(
+                f"Empty worksheet balance mismatch for account {account_name!r}: "
+                f"ledger balance before {p_start} is {expected_bal}, empty export reports {bal}",
+                code="balance_mismatch",
+                file_path=empty_seg.file_path,
+                sheet=empty_seg.sheet_name,
+                row=row_ref,
+            )
+        return
+
+    if bal not in (merged_opening, merged_closing):
+        raise MigrationError(
+            f"Empty worksheet balance mismatch for account {account_name!r}: empty export "
+            f"reports {bal}, matching neither merged opening ({merged_opening}) nor "
+            f"merged closing ({merged_closing})",
+            code="balance_mismatch",
+            file_path=empty_seg.file_path,
+            sheet=empty_seg.sheet_name,
+            row=row_ref,
+        )
+
+
 def _merge_account_segments(
     account_name: str,
     segments: list[ParsedSheet],
@@ -195,51 +289,213 @@ def _merge_account_segments(
             0,
         )
 
+    def _row_financial_key(r: RawTransactionRow) -> tuple[Any, ...]:
+        return (
+            r.occurred_at_utc,
+            r.tx_type,
+            r.amount_minor,
+            r.prev_balance_minor,
+            r.computed_balance_minor,
+        )
+
+    def _row_day_bounds(r: RawTransactionRow) -> tuple[str, str]:
+        assert r.occurred_at_dt is not None
+        local_day = r.occurred_at_dt.astimezone(tz).date()
+        return start_of_local_day_utc(local_day, tz), end_of_local_day_utc(local_day, tz)
+
+    def _can_concat_after(
+        seg: ParsedSheet,
+        cur_rows: list[RawTransactionRow],
+        cur_closing: int,
+        cur_period_end: str | None,
+        cur_fin_keys: set[tuple[Any, ...]],
+    ) -> str | None:
+        """Return None if `seg` can validly append after `cur_rows` with zero overlap,
+        or a diagnostic error code/reason."""
+        if seg.rows[0].occurred_at_utc < cur_rows[-1].occurred_at_utc:
+            return "overlap_conflict"
+        if any(_row_financial_key(r) in cur_fin_keys for r in seg.rows):
+            return "overlap_conflict"
+        last_day_start, _ = _row_day_bounds(cur_rows[-1])
+        if seg.opening_balance_at_utc is not None and seg.opening_balance_at_utc < last_day_start:
+            return "overlap_conflict"
+        _, next_day_end = _row_day_bounds(seg.rows[0])
+        if cur_period_end is not None and cur_period_end > next_day_end:
+            return "overlap_conflict"
+        if cur_closing != seg.opening_balance_minor:
+            return "balance_mismatch"
+        return None
+
+    def _can_concat_before(
+        seg: ParsedSheet,
+        cur_rows: list[RawTransactionRow],
+        cur_opening: int,
+        cur_period_start: str | None,
+        cur_fin_keys: set[tuple[Any, ...]],
+    ) -> str | None:
+        """Return None if `seg` can validly prepend before `cur_rows` with zero overlap,
+        or a diagnostic error code/reason."""
+        if seg.rows[-1].occurred_at_utc > cur_rows[0].occurred_at_utc:
+            return "overlap_conflict"
+        if any(_row_financial_key(r) in cur_fin_keys for r in seg.rows):
+            return "overlap_conflict"
+        first_day_start, first_day_end = _row_day_bounds(cur_rows[0])
+        if seg.period_end_utc is not None and seg.period_end_utc > first_day_end:
+            return "overlap_conflict"
+        prev_day_start, _ = _row_day_bounds(seg.rows[-1])
+        if cur_period_start is not None and cur_period_start < prev_day_start:
+            return "overlap_conflict"
+        if seg.closing_balance_minor != cur_opening:
+            return "balance_mismatch"
+        return None
+
     first = non_empty[0]
     merged_rows: list[RawTransactionRow] = list(first.rows)
     merged_keys: list[tuple[Any, ...]] = [_row_dedupe_key(r) for r in merged_rows]
+    merged_fin_keys: set[tuple[Any, ...]] = {_row_financial_key(r) for r in merged_rows}
     merged_opening = first.opening_balance_minor
     merged_closing = first.closing_balance_minor
+    merged_opening_at_utc = first.opening_balance_at_utc
+    merged_period_end_utc = first.period_end_utc
     deduped_count = 0
 
-    for seg in non_empty[1:]:
-        seg_keys = [_row_dedupe_key(r) for r in seg.rows]
+    def _expand_period_bounds(seg: ParsedSheet) -> None:
+        nonlocal merged_opening_at_utc, merged_period_end_utc
+        if seg.opening_balance_at_utc is not None and (
+            merged_opening_at_utc is None or seg.opening_balance_at_utc < merged_opening_at_utc
+        ):
+            merged_opening_at_utc = seg.opening_balance_at_utc
+        if seg.period_end_utc is not None and (
+            merged_period_end_utc is None or seg.period_end_utc > merged_period_end_utc
+        ):
+            merged_period_end_utc = seg.period_end_utc
 
-        # Case 1: Segment is completely contained in already-merged history.
-        if _is_contiguous_subsequence(seg_keys, merged_keys):
-            deduped_count += len(seg.rows)
-            continue
+    pending = list(non_empty[1:])
+    while pending:
+        progressed = False
+        next_pending: list[ParsedSheet] = []
+        for seg in pending:
+            seg_keys = [_row_dedupe_key(r) for r in seg.rows]
 
-        # Case 2: Find maximal suffix of merged_keys matching prefix of seg_keys.
-        max_overlap = min(len(merged_keys), len(seg_keys))
-        overlap = 0
-        for k in range(max_overlap, 0, -1):
-            if merged_keys[-k:] == seg_keys[:k]:
-                overlap = k
-                break
+            # Case 1a: Segment is completely contained in already-merged history.
+            if _is_contiguous_subsequence(seg_keys, merged_keys):
+                deduped_count += len(seg.rows)
+                _expand_period_bounds(seg)
+                progressed = True
+                continue
 
-        if overlap > 0:
-            deduped_count += overlap
-            new_rows = seg.rows[overlap:]
-            merged_rows.extend(new_rows)
-            merged_keys.extend(seg_keys[overlap:])
-            merged_closing = seg.closing_balance_minor
-        elif merged_closing == seg.opening_balance_minor:
-            # Exact adjacent consecutive export with zero overlap.
-            merged_rows.extend(seg.rows)
-            merged_keys.extend(seg_keys)
-            merged_closing = seg.closing_balance_minor
-        else:
-            # Non-contiguous overlap or gap — reject explicitly with sheet + row context.
+            # Case 1b: Already-merged history is completely contained in segment.
+            if _is_contiguous_subsequence(merged_keys, seg_keys):
+                deduped_count += len(merged_rows)
+                merged_rows = list(seg.rows)
+                merged_keys = list(seg_keys)
+                merged_fin_keys = {_row_financial_key(r) for r in merged_rows}
+                merged_opening = seg.opening_balance_minor
+                merged_closing = seg.closing_balance_minor
+                _expand_period_bounds(seg)
+                progressed = True
+                continue
+
+            # Case 2a: Suffix of merged matches prefix of seg (append).
+            max_overlap = min(len(merged_keys), len(seg_keys))
+            suffix_overlap = 0
+            for k in range(max_overlap, 0, -1):
+                if merged_keys[-k:] == seg_keys[:k]:
+                    suffix_overlap = k
+                    break
+
+            # Case 2b: Prefix of merged matches suffix of seg (prepend, e.g. mid-minute split).
+            prefix_overlap = 0
+            for k in range(max_overlap, 0, -1):
+                if seg_keys[-k:] == merged_keys[:k]:
+                    prefix_overlap = k
+                    break
+
+            if suffix_overlap > 0 and suffix_overlap >= prefix_overlap:
+                deduped_count += suffix_overlap
+                new_rows = seg.rows[suffix_overlap:]
+                merged_rows.extend(new_rows)
+                merged_keys.extend(seg_keys[suffix_overlap:])
+                merged_fin_keys.update(_row_financial_key(r) for r in new_rows)
+                merged_closing = seg.closing_balance_minor
+                _expand_period_bounds(seg)
+                progressed = True
+                continue
+
+            if prefix_overlap > 0:
+                deduped_count += prefix_overlap
+                new_rows = seg.rows[:-prefix_overlap]
+                merged_rows = [*new_rows, *merged_rows]
+                merged_keys = [*seg_keys[:-prefix_overlap], *merged_keys]
+                merged_fin_keys.update(_row_financial_key(r) for r in new_rows)
+                merged_opening = seg.opening_balance_minor
+                _expand_period_bounds(seg)
+                progressed = True
+                continue
+
+            # Case 3a: Zero-overlap adjacent append.
+            if (
+                _can_concat_after(
+                    seg, merged_rows, merged_closing, merged_period_end_utc, merged_fin_keys
+                )
+                is None
+            ):
+                merged_rows.extend(seg.rows)
+                merged_keys.extend(seg_keys)
+                merged_fin_keys.update(_row_financial_key(r) for r in seg.rows)
+                merged_closing = seg.closing_balance_minor
+                _expand_period_bounds(seg)
+                progressed = True
+                continue
+
+            # Case 3b: Zero-overlap adjacent prepend (e.g. shorter earlier mid-minute split).
+            if (
+                _can_concat_before(
+                    seg, merged_rows, merged_opening, merged_opening_at_utc, merged_fin_keys
+                )
+                is None
+            ):
+                merged_rows = [*seg.rows, *merged_rows]
+                merged_keys = [*seg_keys, *merged_keys]
+                merged_fin_keys.update(_row_financial_key(r) for r in seg.rows)
+                merged_opening = seg.opening_balance_minor
+                _expand_period_bounds(seg)
+                progressed = True
+                continue
+
+            next_pending.append(seg)
+
+        if not progressed:
+            seg = next_pending[0]
+            after_err = _can_concat_after(
+                seg, merged_rows, merged_closing, merged_period_end_utc, merged_fin_keys
+            )
+            before_err = _can_concat_before(
+                seg, merged_rows, merged_opening, merged_opening_at_utc, merged_fin_keys
+            )
+            if after_err == "overlap_conflict" and before_err == "overlap_conflict":
+                raise MigrationError(
+                    f"Conflicting overlapping exports for account {account_name!r}: "
+                    f"periods/timestamps overlap (merged spans {merged_rows[0].occurred_at_utc}.."
+                    f"{merged_rows[-1].occurred_at_utc}, next spans {seg.rows[0].occurred_at_utc}.."
+                    f"{seg.rows[-1].occurred_at_utc}) with no matching transaction sequence "
+                    "(for example, a row note or amount was edited between exports)",
+                    code="overlap_conflict",
+                    file_path=seg.file_path,
+                    sheet=seg.sheet_name,
+                    row=seg.rows[0].row_num,
+                )
             raise MigrationError(
                 f"Balance discontinuity when merging multi-file sheets for account "
-                f"{account_name!r}: previous closing balance is {merged_closing}, "
-                f"next file opens at {seg.opening_balance_minor} with no matching overlap",
+                f"{account_name!r}: merged balance range is {merged_opening}..{merged_closing}, "
+                f"next file spans {seg.opening_balance_minor}..{seg.closing_balance_minor} "
+                "with no matching overlap",
                 code="balance_mismatch",
                 file_path=seg.file_path,
                 sheet=seg.sheet_name,
                 row=seg.rows[0].row_num,
             )
+        pending = next_pending
 
     # Final mathematical proof over the entire merged chronological chain.
     running = merged_opening
@@ -266,8 +522,19 @@ def _merge_account_segments(
             row=last_row.row_num,
         )
 
-    if first.opening_balance_at_utc is not None:
-        opening_at = first.opening_balance_at_utc
+    # Empty worksheets for this account are balance checkpoints, not noise: a later
+    # empty export disagreeing with the merged balance means an export is missing.
+    for empty_seg in [s for s in ordered if not s.rows]:
+        _verify_empty_sheet_checkpoint(
+            account_name,
+            empty_seg,
+            merged_opening=merged_opening,
+            merged_closing=merged_closing,
+            merged_rows=merged_rows,
+        )
+
+    if merged_opening_at_utc is not None:
+        opening_at = merged_opening_at_utc
     else:
         earliest_dt = merged_rows[0].occurred_at_dt
         assert earliest_dt is not None
@@ -287,81 +554,183 @@ def _merge_account_segments(
     )
 
 
+def _solve_unique_max_matching(
+    edges_by_out: list[list[tuple[int, int]]],
+    signature_fn: Any,
+) -> list[list[int]]:
+    """Find maximum-weight perfect bipartite matching(s), returning up to 2 distinct solutions.
+
+    Each entry in `edges_by_out[i]` is `(in_idx, weight)` sorted descending by weight.
+    Two returned solutions with equal weight and distinct canonical signatures prove
+    the pairing is ambiguous (identical duplicate legs between the same accounts
+    collapse to the same signature).
+    """
+    n = len(edges_by_out)
+    # Branch on the most constrained transfer_out rows first for fast pruning.
+    order = sorted(range(n), key=lambda i: (len(edges_by_out[i]), i))
+    max_edge_by_pos = [max((w for _, w in edges_by_out[out_idx]), default=-1) for out_idx in order]
+    suffix_upper = [0] * (n + 1)
+    for pos in range(n - 1, -1, -1):
+        suffix_upper[pos] = suffix_upper[pos + 1] + max(max_edge_by_pos[pos], 0)
+
+    best_weight = -1
+    best_solutions: list[list[int]] = []
+    best_signatures: set[tuple[Any, ...]] = set()
+    used_in = [False] * n
+    current = [-1] * n
+
+    def backtrack(pos: int, weight: int) -> None:
+        nonlocal best_weight, best_solutions, best_signatures
+        if pos == n:
+            sig = signature_fn(current)
+            if weight > best_weight:
+                best_weight = weight
+                best_solutions = [list(current)]
+                best_signatures = {sig}
+            elif weight == best_weight and sig not in best_signatures and len(best_solutions) < 2:
+                best_solutions.append(list(current))
+                best_signatures.add(sig)
+            return
+
+        if weight + suffix_upper[pos] < best_weight:
+            return
+
+        out_idx = order[pos]
+        for in_idx, edge_w in edges_by_out[out_idx]:
+            if used_in[in_idx]:
+                continue
+            used_in[in_idx] = True
+            current[out_idx] = in_idx
+            backtrack(pos + 1, weight + edge_w)
+            used_in[in_idx] = False
+            current[out_idx] = -1
+
+    backtrack(0, 0)
+    return best_solutions
+
+
 def _pair_transfers(
     merged_accounts: list[_MergedAccount],
     id_gen: UuidV7Generator,
 ) -> dict[int, str]:
-    """Pair every transfer_out with its matching transfer_in on a distinct account.
+    """Pair every transfer_out with its matching transfer_in jointly per timestamp.
 
-    Returns a mapping `id(row_obj) -> transfer_group_id (UUIDv7)`.
+    Explicitly named counterparty accounts are hard constraints (mismatched names
+    can never pair), same-currency fee transfers are allowed on explicitly
+    confirmed links, and ambiguous equal-weight pairings abort instead of
+    guessing by account iteration order.
     """
-    outs: list[tuple[_MergedAccount, RawTransactionRow]] = []
-    ins: list[tuple[_MergedAccount, RawTransactionRow]] = []
+    outs_by_ts: dict[str, list[tuple[_MergedAccount, RawTransactionRow]]] = {}
+    ins_by_ts: dict[str, list[tuple[_MergedAccount, RawTransactionRow]]] = {}
 
     for acc in merged_accounts:
         for row in acc.rows:
             if row.tx_type == "transfer_out":
-                outs.append((acc, row))
+                outs_by_ts.setdefault(row.occurred_at_utc, []).append((acc, row))
             elif row.tx_type == "transfer_in":
-                ins.append((acc, row))
+                ins_by_ts.setdefault(row.occurred_at_utc, []).append((acc, row))
 
-    if len(outs) != len(ins):
-        unmatched = outs[0][1] if len(outs) > len(ins) else ins[0][1]
-        raise MigrationError(
-            f"Unbalanced transfer legs across workbook(s): "
-            f"{len(outs)} transfer_out vs {len(ins)} transfer_in",
-            code="invalid_transfer",
-            file_path=unmatched.file_path,
-            sheet=unmatched.sheet_name,
-            row=unmatched.row_num,
-        )
-
-    used_in: set[int] = set()
     pair_ids: dict[int, str] = {}
-
-    for out_acc, out_row in outs:
-        candidates: list[tuple[int, int]] = []
-        for idx, (in_acc, in_row) in enumerate(ins):
-            if idx in used_in:
-                continue
-            if in_acc.name == out_acc.name:
-                continue
-            if in_row.occurred_at_utc != out_row.occurred_at_utc:
-                continue
-
-            same_cur = in_acc.currency == out_acc.currency
-            if same_cur and in_row.amount_minor != out_row.amount_minor:
-                continue
-
-            score = 0
-            if out_row.transfer_account and out_row.transfer_account == in_acc.name:
-                score += 4
-            if in_row.transfer_account and in_row.transfer_account == out_acc.name:
-                score += 4
-            if (out_row.note or "") == (in_row.note or "") and (out_row.note is not None):
-                score += 2
-            if same_cur:
-                score += 1
-            candidates.append((score, idx))
-
-        if not candidates:
+    for ts in sorted(set(outs_by_ts) | set(ins_by_ts)):
+        bucket_outs = outs_by_ts.get(ts, [])
+        bucket_ins = ins_by_ts.get(ts, [])
+        if len(bucket_outs) != len(bucket_ins):
+            unmatched = (
+                bucket_outs[0][1] if len(bucket_outs) > len(bucket_ins) else bucket_ins[0][1]
+            )
             raise MigrationError(
-                f"Orphan transfer_out on account {out_acc.name!r} at {out_row.occurred_at_utc} "
-                f"with no matching transfer_in on another account",
+                f"Unbalanced transfer legs at {ts}: "
+                f"{len(bucket_outs)} transfer_out vs {len(bucket_ins)} transfer_in",
                 code="invalid_transfer",
-                file_path=out_row.file_path,
-                sheet=out_row.sheet_name,
-                row=out_row.row_num,
+                file_path=unmatched.file_path,
+                sheet=unmatched.sheet_name,
+                row=unmatched.row_num,
             )
 
-        candidates.sort(key=lambda pair: (-pair[0], pair[1]))
-        chosen_idx = candidates[0][1]
-        used_in.add(chosen_idx)
-        _, matched_in = ins[chosen_idx]
+        edges_by_out: list[list[tuple[int, int]]] = []
+        for out_acc, out_row in bucket_outs:
+            edges: list[tuple[int, int]] = []
+            for in_idx, (in_acc, in_row) in enumerate(bucket_ins):
+                if in_acc.name == out_acc.name:
+                    continue
+                # Hard constraints for explicitly named counterparty accounts.
+                if out_row.transfer_account and out_row.transfer_account != in_acc.name:
+                    continue
+                if in_row.transfer_account and in_row.transfer_account != out_acc.name:
+                    continue
 
-        tg_id = id_gen.next_id()
-        pair_ids[id(out_row)] = tg_id
-        pair_ids[id(matched_in)] = tg_id
+                same_cur = in_acc.currency == out_acc.currency
+                explicit_link = (out_row.transfer_account == in_acc.name) or (
+                    in_row.transfer_account == out_acc.name
+                )
+                # Same-currency transfers with differing amounts (e.g. a fee deducted)
+                # are allowed only when counterparty accounts explicitly confirm the link.
+                if same_cur and in_row.amount_minor != out_row.amount_minor and not explicit_link:
+                    continue
+
+                score = 0
+                if out_row.transfer_account == in_acc.name:
+                    score += 8
+                if in_row.transfer_account == out_acc.name:
+                    score += 8
+                if same_cur and in_row.amount_minor == out_row.amount_minor:
+                    score += 4
+                if out_row.note is not None and out_row.note == in_row.note:
+                    score += 2
+                edges.append((in_idx, score))
+
+            edges.sort(key=lambda item: (-item[1], item[0]))
+            edges_by_out.append(edges)
+
+        def _matching_signature(
+            assignment: list[int],
+            outs: list[tuple[_MergedAccount, RawTransactionRow]] = bucket_outs,
+            ins: list[tuple[_MergedAccount, RawTransactionRow]] = bucket_ins,
+        ) -> tuple[Any, ...]:
+            return tuple(
+                sorted(
+                    (
+                        outs[o_i][0].name,
+                        outs[o_i][1].amount_minor,
+                        outs[o_i][1].note or "",
+                        ins[i_i][0].name,
+                        ins[i_i][1].amount_minor,
+                        ins[i_i][1].note or "",
+                    )
+                    for o_i, i_i in enumerate(assignment)
+                )
+            )
+
+        solutions = _solve_unique_max_matching(edges_by_out, _matching_signature)
+        if not solutions:
+            first_out = bucket_outs[0][1]
+            raise MigrationError(
+                f"Could not pair transfer legs at {ts} without violating distinct-account, "
+                "counterparty, or currency/amount constraints",
+                code="invalid_transfer",
+                file_path=first_out.file_path,
+                sheet=first_out.sheet_name,
+                row=first_out.row_num,
+            )
+
+        if len(solutions) > 1:
+            first_out = bucket_outs[0][1]
+            raise MigrationError(
+                f"Ambiguous transfer pairing at {ts}: multiple distinct equal-score pairings "
+                "exist; populate the 'Transfer Account' column or distinct notes to disambiguate",
+                code="invalid_transfer",
+                file_path=first_out.file_path,
+                sheet=first_out.sheet_name,
+                row=first_out.row_num,
+            )
+
+        chosen = solutions[0]
+        for out_idx, in_idx in enumerate(chosen):
+            _, out_row = bucket_outs[out_idx]
+            _, matched_in = bucket_ins[in_idx]
+            tg_id = id_gen.next_id()
+            pair_ids[id(out_row)] = tg_id
+            pair_ids[id(matched_in)] = tg_id
 
     return pair_ids
 

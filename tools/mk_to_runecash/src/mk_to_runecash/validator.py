@@ -30,9 +30,10 @@ def validate_snapshot_v1(
     Returns computed confirmed balances per account_id (in minor units).
     Raises MigrationError on any violation.
     """
-    if snapshot.get("schema_version") != 1:
+    schema_version = snapshot.get("schema_version")
+    if not _is_exact_int(schema_version) or schema_version != 1:
         raise MigrationError(
-            f"Unsupported schema_version: {snapshot.get('schema_version')!r}",
+            f"Unsupported schema_version: {schema_version!r}",
             code="unsupported_schema_version",
         )
     if not is_valid_utc_ms_timestamp(snapshot.get("exported_at", "")):
