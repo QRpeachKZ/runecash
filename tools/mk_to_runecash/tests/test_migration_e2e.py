@@ -2531,9 +2531,7 @@ def test_negative_summary_like_notes_below_blank_separator_rejected(tmp_path: Pa
     wb.save(xlsx)
 
     out = tmp_path / "summary_like_notes.json"
-    res = _run_cli(
-        "convert", str(xlsx), "--map", str(cat_map), "--tz", "UTC", "--out", str(out)
-    )
+    res = _run_cli("convert", str(xlsx), "--map", str(cat_map), "--tz", "UTC", "--out", str(out))
     assert res.returncode != 0
     assert "invalid_sheet_structure" in res.stderr
     assert not out.exists()
@@ -2622,3 +2620,48 @@ def test_negative_vnd_single_dot_thousands_and_path_tz_and_leading_col_footer(
     snap = json.loads(out_lead.read_text(encoding="utf-8"))
     balances = validate_snapshot_v1(snap, require_migration_rules=True)
     assert balances[snap["accounts"][0]["id"]] == 9000
+
+
+def test_e2e_footer_period_in_date_col_and_ending_balance_right_of_date(tmp_path: Path) -> None:
+    """Footer Period in Date col and Ending balance right of Date col must both parse cleanly."""
+    cat_map = tmp_path / "map.json"
+    cat_map.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "mappings": [
+                    {
+                        "source_parent": "Food",
+                        "source_category": "Coffee",
+                        "parent": "Food",
+                        "child": "Coffee",
+                        "kind": "expense",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    xlsx = tmp_path / "footer_period_and_ending.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Wallet USD"
+    ws.append(["Account", "Wallet USD", "Currency", "USD"])
+    ws.append(["Opening balance", "100.00"])
+    ws.append(["Date", "Time", "Type", "Parent Category", "Category", "Amount", "Balance", "Note"])
+    ws.append(["1/15/2026", "10:00", "Expense", "Food", "Coffee", "10.00", "90.00", "Latte"])
+    ws.append([])
+    # Period inline KV in Date col (col A), and Ending balance in Amount|Balance (cols F|G).
+    ws.append(["Period: 1/10/2026 - 1/31/2026"])
+    ws.append(["", "", "", "", "", "Ending balance", "90.00"])
+    wb.save(xlsx)
+
+    out = tmp_path / "footer_period_and_ending.json"
+    res = _run_cli("convert", str(xlsx), "--map", str(cat_map), "--tz", "UTC", "--out", str(out))
+    assert res.returncode == 0, res.stderr
+    snap = json.loads(out.read_text(encoding="utf-8"))
+    acc = snap["accounts"][0]
+    assert acc["opening_balance_at"] == "2026-01-10T00:00:00.000Z"
+    balances = validate_snapshot_v1(snap, require_migration_rules=True)
+    assert balances[acc["id"]] == 9000

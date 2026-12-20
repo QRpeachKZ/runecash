@@ -512,12 +512,61 @@ def _row_has_transaction_data(ws: Any, row_num: int, col_map: dict[str, int]) ->
     return False
 
 
-def _looks_like_date_value(val: object) -> bool:
+_TX_DATE_RE = re.compile(
+    r"^(?:\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d{2}-\d{2})"
+    r"(?:[T\s]+\d{1,2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?)?$"
+)
+
+
+def _looks_like_tx_date(val: object) -> bool:
+    """True only for standalone date/datetime values, not prose containing a date."""
     if isinstance(val, (datetime, date)):
         return True
     if isinstance(val, str):
-        return bool(_PERIOD_DATE_RE.search(val.strip()))
+        return bool(_TX_DATE_RE.match(val.strip()))
     return False
+
+
+def _is_pure_summary_row(row_values: list[object]) -> bool:
+    """True when every non-empty cell belongs to recognized summary labels/values.
+
+    Mirrors `_scan_summary_rows` (inline `Label: Value`, horizontal `Label | Value`,
+    and stacked header rows). Returns False if any non-empty cell sits outside a
+    summary pair (such as a transaction Date, Type, or Amount), so transaction rows
+    with summary-like notes can never masquerade as footers.
+    """
+    n = len(row_values)
+    idx = 0
+    matched_any = False
+    while idx < n:
+        val = row_values[idx]
+        if val is None or (isinstance(val, str) and not val.strip()):
+            idx += 1
+            continue
+        if _parse_inline_kv(val) is not None:
+            matched_any = True
+            idx += 1
+            continue
+        if isinstance(val, str) and _find_summary_key(val) is not None:
+            matched_any = True
+            next_idx = idx + 1
+            while next_idx < n:
+                cand = row_values[next_idx]
+                if cand is None or (isinstance(cand, str) and not cand.strip()):
+                    next_idx += 1
+                    continue
+                if isinstance(cand, str) and (
+                    _find_summary_key(cand) is not None or _parse_inline_kv(cand) is not None
+                ):
+                    idx = next_idx
+                else:
+                    idx = next_idx + 1
+                break
+            else:
+                idx = n
+            continue
+        return False
+    return matched_any
 
 
 def _require_footer_only_below(
@@ -563,44 +612,23 @@ def _require_footer_only_below(
         if r in stacked_value_rows or _is_row_blank(ws, r, table_cols):
             continue
         all_cells = [ws.cell(row=r, column=c).value for c in range(1, max_col + 1)]
+        if _is_pure_summary_row(all_cells):
+            continue
         first_non_empty = next(
             (v for v in all_cells if v is not None and (not isinstance(v, str) or v.strip())),
             None,
         )
         date_val = ws.cell(row=r, column=date_col).value if date_col else None
-        # Explicit non-empty footer markers (e.g. "Total", "Exported from...") are valid footers.
+        has_tx_data = _row_has_transaction_data(ws, r, col_map)
+        # Explicit non-empty footer markers (e.g. "Total", "Exported from...") are valid footers
+        # unless the row is also a dated transaction row.
         is_named_footer = any(
             isinstance(v, str) and bool(v.strip()) and _is_footer_marker(v)
             for v in (date_val, first_non_empty)
         )
-        if is_named_footer:
+        if is_named_footer and not (_looks_like_tx_date(date_val) and has_tx_data):
             continue
-        if _looks_like_date_value(date_val):
-            raise MigrationError(
-                "Transaction data found below the blank separator row beneath the table; "
-                "interior blank rows are not supported and trailing history would be lost",
-                code="invalid_sheet_structure",
-                file_path=file_path,
-                sheet=sheet_name,
-                row=r,
-            )
-
-        summary_label_col = next(
-            (
-                c
-                for c, v in enumerate(all_cells, start=1)
-                if isinstance(v, str)
-                and (_find_summary_key(v) is not None or _parse_inline_kv(v) is not None)
-            ),
-            None,
-        )
-        has_summary_label = summary_label_col is not None
-        summary_in_service_col = (
-            summary_label_col is not None and date_col is not None and summary_label_col <= date_col
-        )
-        if has_summary_label and summary_in_service_col:
-            continue
-        if _row_has_transaction_data(ws, r, col_map):
+        if _looks_like_tx_date(date_val) or has_tx_data:
             raise MigrationError(
                 "Transaction data found below the blank separator row beneath the table; "
                 "interior blank rows are not supported and trailing history would be lost",
