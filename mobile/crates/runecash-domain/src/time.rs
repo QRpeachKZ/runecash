@@ -139,6 +139,19 @@ pub fn shift_timestamp_ms(ts: &str, delta_ms: i64) -> Result<String, DomainError
     Ok(format_utc_ms(ms + delta_ms))
 }
 
+/// Advances a timestamp strictly past `prev_ts` per `contracts/domain-rules.md` § 1.4.
+/// Returns `candidate_now` when `candidate_now > prev_ts`, otherwise `prev_ts + 1ms` so
+/// same-millisecond edits or slight clock drift never lose LWW against their own prior state.
+pub fn advance_updated_at(prev_ts: &str, candidate_now: &str) -> Result<String, DomainError> {
+    let prev_ms = parse_utc_ms(prev_ts)?;
+    let cand_ms = parse_utc_ms(candidate_now)?;
+    if cand_ms > prev_ms {
+        Ok(candidate_now.to_string())
+    } else {
+        Ok(format_utc_ms(prev_ms.saturating_add(1)))
+    }
+}
+
 fn parse_digits(slice: &[u8]) -> Result<u32, DomainError> {
     let mut val = 0u32;
     for &c in slice {

@@ -175,10 +175,66 @@ fn quick_add_transfer_amount_and_date_regressions() {
         "second shift must advance from the already-overridden timestamp"
     );
 
-    // --- Changing sync settings is blocked while a sync is in flight. ---
+    // --- Editing a same-currency transfer leg in History modal syncs BOTH legs' amounts. ---
+    state.reload_history();
+    let same_rub_out = state
+        .history_txs
+        .iter()
+        .find(|t| t.tx_type == TransactionType::TransferOut && t.amount_minor == 70_000)
+        .expect("same-currency transfer out leg")
+        .clone();
+    let same_group = same_rub_out.transfer_group_id.clone().unwrap();
+    state.open_edit_modal(&same_rub_out.id);
+    state
+        .edit_modal
+        .as_mut()
+        .unwrap()
+        .amount_edit
+        .replace_text("650");
+    state.save_edit_modal();
+    let pair: Vec<_> = all_txs(&state)
+        .into_iter()
+        .filter(|t| t.transfer_group_id.as_deref() == Some(same_group.as_str()))
+        .collect();
+    assert_eq!(pair.len(), 2);
+    assert!(
+        pair.iter().all(|t| t.amount_minor == 65_000),
+        "editing a same-currency transfer leg in History must update both legs: {:?}",
+        pair
+    );
+
+    // --- Bearer token input starts masked, saves cleanly, refreshes outbox_count on URL switch,
+    //     and blocks sync config changes while a sync is in flight. ---
+    assert!(
+        !state.sync_token_edit.is_revealed(),
+        "Bearer token input must be masked by default"
+    );
+    // Drain outbox first so we can verify save_sync_settings refreshes outbox_count after URL change.
+    loop {
+        let pending = state.store.pending_outbox_batch(500).unwrap();
+        if pending.is_empty() {
+            break;
+        }
+        let ack: Vec<_> = pending
+            .iter()
+            .map(|e| (e.entity_type, e.entity_id.clone(), e.local_rev))
+            .collect();
+        state.store.finish_push_batch(&ack, &[]).unwrap();
+    }
+    state.reload_all();
+    assert_eq!(state.outbox_count, 0);
+
     state.sync_url_edit.text = "https://server-a.example.com".to_string();
-    state.sync_token_edit.text = "token-a".to_string();
+    state.sync_token_edit.replace_str("token-a");
     assert!(state.save_sync_settings());
+    assert!(
+        state.outbox_count > 0,
+        "save_sync_settings must refresh outbox_count after server_url change re-queues bootstrap"
+    );
+    assert_eq!(
+        state.store.get_sync_state().unwrap().auth_token.as_deref(),
+        Some("token-a")
+    );
     state.sync_in_flight = true;
     state.sync_url_edit.text = "https://server-b.example.com".to_string();
     assert!(

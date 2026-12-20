@@ -402,3 +402,402 @@ fn store_sync_cursor_resets_when_server_url_changes() {
         .unwrap();
     assert_eq!(st2.last_synced_seq, 7);
 }
+
+#[test]
+fn store_outbox_holds_transactions_until_account_and_child_category_acked() {
+    let store = Store::open_in_memory().unwrap();
+    let acc = test_account(
+        "019b3500-0000-7000-8000-000000002b01",
+        "Cards",
+        "RUB",
+        10_000,
+    );
+    let root = Category {
+        id: "019b3500-0000-7000-8000-000000002b02".to_string(),
+        parent_id: None,
+        name: "Food".to_string(),
+        kind: CategoryKind::Expense,
+        color: None,
+        icon: None,
+        updated_at: "2026-12-19T08:00:00.000Z".to_string(),
+        deleted_at: None,
+    };
+    let child = Category {
+        id: "019b3500-0000-7000-8000-000000002b03".to_string(),
+        parent_id: Some(root.id.clone()),
+        name: "Coffee".to_string(),
+        kind: CategoryKind::Expense,
+        color: None,
+        icon: None,
+        updated_at: "2026-12-19T08:01:00.000Z".to_string(),
+        deleted_at: None,
+    };
+    let tx = Transaction {
+        id: "019b3500-0000-7000-8000-000000002b04".to_string(),
+        account_id: acc.id.clone(),
+        category_id: Some(child.id.clone()),
+        tx_type: TransactionType::Expense,
+        amount_minor: 35_000,
+        occurred_at: "2026-12-19T08:02:00.000Z".to_string(),
+        note: Some("Morning coffee".to_string()),
+        tags: Vec::new(),
+        transfer_group_id: None,
+        status: TransactionStatus::Confirmed,
+        origin: "mobile".to_string(),
+        updated_at: "2026-12-19T08:02:00.000Z".to_string(),
+        deleted_at: None,
+    };
+
+    store.upsert_account(&acc).unwrap();
+    store.upsert_category(&root).unwrap();
+    store.upsert_category(&child).unwrap();
+    store.upsert_transaction(&tx).unwrap();
+
+    // Batch 1: ONLY account + root category (child waits for root; tx waits for account & child).
+    let b1 = store.pending_outbox_batch(500).unwrap();
+    let b1_ids: Vec<&str> = b1.iter().map(|e| e.entity_id.as_str()).collect();
+    assert_eq!(b1_ids, vec![acc.id.as_str(), root.id.as_str()]);
+    let ack1: Vec<_> = b1
+        .iter()
+        .map(|e| (e.entity_type, e.entity_id.clone(), e.local_rev))
+        .collect();
+    store.finish_push_batch(&ack1, &[]).unwrap();
+
+    // Batch 2: ONLY child category (tx still waits for child category to be acked).
+    let b2 = store.pending_outbox_batch(500).unwrap();
+    let b2_ids: Vec<&str> = b2.iter().map(|e| e.entity_id.as_str()).collect();
+    assert_eq!(b2_ids, vec![child.id.as_str()]);
+    let ack2: Vec<_> = b2
+        .iter()
+        .map(|e| (e.entity_type, e.entity_id.clone(), e.local_rev))
+        .collect();
+    store.finish_push_batch(&ack2, &[]).unwrap();
+
+    // Batch 3: transaction is now eligible once both its account and child category are acked.
+    let b3 = store.pending_outbox_batch(500).unwrap();
+    let b3_ids: Vec<&str> = b3.iter().map(|e| e.entity_id.as_str()).collect();
+    assert_eq!(b3_ids, vec![tx.id.as_str()]);
+}
+
+#[test]
+fn store_transfer_leg_amount_edit_syncs_same_currency_and_keeps_cross_currency_independent() {
+    let store = Store::open_in_memory().unwrap();
+    let rub_a = test_account(
+        "019b3500-0000-7000-8000-000000002c01",
+        "RUB A",
+        "RUB",
+        100_000,
+    );
+    let rub_b = test_account(
+        "019b3500-0000-7000-8000-000000002c02",
+        "RUB B",
+        "RUB",
+        20_000,
+    );
+    let usd_c = test_account(
+        "019b3500-0000-7000-8000-000000002c03",
+        "USD C",
+        "USD",
+        50_000,
+    );
+    store.upsert_account(&rub_a).unwrap();
+    store.upsert_account(&rub_b).unwrap();
+    store.upsert_account(&usd_c).unwrap();
+
+    // Same-currency transfer: editing one leg's amount must update the sibling atomically.
+    let g_same = "019b3500-0000-7000-8000-000000002c10".to_string();
+    let mut same_out = transfer_leg(
+        "019b3500-0000-7000-8000-000000002c11",
+        &rub_a.id,
+        &g_same,
+        TransactionType::TransferOut,
+        5_000,
+    );
+    let mut same_in = transfer_leg(
+        "019b3500-0000-7000-8000-000000002c12",
+        &rub_b.id,
+        &g_same,
+        TransactionType::TransferIn,
+        5_000,
+    );
+    same_out.status = TransactionStatus::Confirmed;
+    same_in.status = TransactionStatus::Confirmed;
+    store.create_transfer(&same_out, &same_in).unwrap();
+
+    let mut edited_same = same_out.clone();
+    edited_same.amount_minor = 8_500;
+    edited_same.updated_at = "2026-12-19T09:00:00.000Z".to_string(); // same ts -> must advance +1ms
+    store.update_transfer_leg(&edited_same, false).unwrap();
+
+    let out_after = store.get_transaction(&same_out.id).unwrap().unwrap();
+    let in_after = store.get_transaction(&same_in.id).unwrap().unwrap();
+    assert_eq!(out_after.amount_minor, 8_500);
+    assert_eq!(in_after.amount_minor, 8_500);
+    assert!(out_after.updated_at > same_out.updated_at);
+    assert!(in_after.updated_at > same_in.updated_at);
+
+    let bals = store.account_balances(true).unwrap();
+    let bal_a = bals.iter().find(|b| b.account.id == rub_a.id).unwrap();
+    let bal_b = bals.iter().find(|b| b.account.id == rub_b.id).unwrap();
+    assert_eq!(bal_a.confirmed_balance_minor, 91_500);
+    assert_eq!(bal_b.confirmed_balance_minor, 28_500);
+
+    // Cross-currency transfer: editing RUB leg must NOT overwrite USD leg amount.
+    let g_fx = "019b3500-0000-7000-8000-000000002c20".to_string();
+    let mut fx_out = transfer_leg(
+        "019b3500-0000-7000-8000-000000002c21",
+        &rub_a.id,
+        &g_fx,
+        TransactionType::TransferOut,
+        95_000,
+    );
+    let mut fx_in = transfer_leg(
+        "019b3500-0000-7000-8000-000000002c22",
+        &usd_c.id,
+        &g_fx,
+        TransactionType::TransferIn,
+        1_000,
+    );
+    fx_out.status = TransactionStatus::Confirmed;
+    fx_in.status = TransactionStatus::Confirmed;
+    store.create_transfer(&fx_out, &fx_in).unwrap();
+
+    let mut edited_fx = fx_out.clone();
+    edited_fx.amount_minor = 97_000;
+    edited_fx.updated_at = "2026-12-19T10:00:00.000Z".to_string();
+    store.update_transfer_leg(&edited_fx, false).unwrap();
+
+    assert_eq!(
+        store
+            .get_transaction(&fx_out.id)
+            .unwrap()
+            .unwrap()
+            .amount_minor,
+        97_000
+    );
+    assert_eq!(
+        store
+            .get_transaction(&fx_in.id)
+            .unwrap()
+            .unwrap()
+            .amount_minor,
+        1_000
+    );
+}
+
+#[test]
+fn store_edits_and_soft_deletes_advance_updated_at_monotonically() {
+    assert_eq!(
+        advance_updated_at("2026-12-19T12:00:00.000Z", "2026-12-19T12:00:00.000Z").unwrap(),
+        "2026-12-19T12:00:00.001Z"
+    );
+    assert_eq!(
+        advance_updated_at("2026-12-19T12:00:00.500Z", "2026-12-19T11:59:50.000Z").unwrap(),
+        "2026-12-19T12:00:00.501Z"
+    );
+    assert_eq!(
+        advance_updated_at("2026-12-19T12:00:00.500Z", "2026-12-19T12:00:01.000Z").unwrap(),
+        "2026-12-19T12:00:01.000Z"
+    );
+
+    let store = Store::open_in_memory().unwrap();
+    let base_ts = "2026-12-19T12:00:00.000Z";
+    let older_ts = "2026-12-19T11:59:00.000Z";
+
+    let mut acc = test_account("019b3500-0000-7000-8000-000000002d01", "A", "RUB", 1000);
+    acc.updated_at = base_ts.to_string();
+    store.upsert_account(&acc).unwrap();
+
+    let archived = store
+        .set_account_archived(&acc.id, Some(older_ts.to_string()), older_ts.to_string())
+        .unwrap();
+    assert_eq!(archived.updated_at, "2026-12-19T12:00:00.001Z");
+
+    let del_acc = store
+        .soft_delete_account(&acc.id, older_ts.to_string())
+        .unwrap();
+    assert_eq!(del_acc.updated_at, "2026-12-19T12:00:00.002Z");
+
+    let cat = Category {
+        id: "019b3500-0000-7000-8000-000000002d02".to_string(),
+        parent_id: None,
+        name: "Solo".to_string(),
+        kind: CategoryKind::Expense,
+        color: None,
+        icon: None,
+        updated_at: base_ts.to_string(),
+        deleted_at: None,
+    };
+    store.upsert_category(&cat).unwrap();
+    let del_cat = store
+        .soft_delete_category(&cat.id, base_ts.to_string())
+        .unwrap();
+    assert_eq!(del_cat.updated_at, "2026-12-19T12:00:00.001Z");
+
+    let tx = Transaction {
+        id: "019b3500-0000-7000-8000-000000002d03".to_string(),
+        account_id: acc.id.clone(),
+        category_id: None,
+        tx_type: TransactionType::Expense,
+        amount_minor: 500,
+        occurred_at: base_ts.to_string(),
+        note: None,
+        tags: Vec::new(),
+        transfer_group_id: None,
+        status: TransactionStatus::Confirmed,
+        origin: "mobile".to_string(),
+        updated_at: base_ts.to_string(),
+        deleted_at: None,
+    };
+    store.upsert_transaction(&tx).unwrap();
+    let del_tx = store
+        .soft_delete_transaction(&tx.id, older_ts.to_string())
+        .unwrap();
+    assert_eq!(del_tx.updated_at, "2026-12-19T12:00:00.001Z");
+}
+
+#[test]
+fn store_history_search_supports_cyrillic_unicode_case_folding() {
+    let store = Store::open_in_memory().unwrap();
+    let acc = test_account(
+        "019b3500-0000-7000-8000-000000002e01",
+        "Карта",
+        "RUB",
+        50_000,
+    );
+    store.upsert_account(&acc).unwrap();
+
+    let root = Category {
+        id: "019b3500-0000-7000-8000-000000002e02".to_string(),
+        parent_id: None,
+        name: "Продукты".to_string(),
+        kind: CategoryKind::Expense,
+        color: None,
+        icon: None,
+        updated_at: "2026-12-19T08:00:00.000Z".to_string(),
+        deleted_at: None,
+    };
+    let child = Category {
+        id: "019b3500-0000-7000-8000-000000002e03".to_string(),
+        parent_id: Some(root.id.clone()),
+        name: "Кофе".to_string(),
+        kind: CategoryKind::Expense,
+        color: None,
+        icon: None,
+        updated_at: "2026-12-19T08:00:00.000Z".to_string(),
+        deleted_at: None,
+    };
+    store.upsert_category(&root).unwrap();
+    store.upsert_category(&child).unwrap();
+
+    let coffee_tx = Transaction {
+        id: "019b3500-0000-7000-8000-000000002e04".to_string(),
+        account_id: acc.id.clone(),
+        category_id: Some(child.id.clone()),
+        tx_type: TransactionType::Expense,
+        amount_minor: 35_000,
+        occurred_at: "2026-12-19T08:30:00.000Z".to_string(),
+        note: Some("Утренний кофе на вынос".to_string()),
+        tags: vec!["Завтрак".to_string()],
+        transfer_group_id: None,
+        status: TransactionStatus::Confirmed,
+        origin: "mobile".to_string(),
+        updated_at: "2026-12-19T08:30:00.000Z".to_string(),
+        deleted_at: None,
+    };
+    let newer_other = Transaction {
+        id: "019b3500-0000-7000-8000-000000002e05".to_string(),
+        account_id: acc.id.clone(),
+        category_id: None,
+        tx_type: TransactionType::Expense,
+        amount_minor: 90_000,
+        occurred_at: "2026-12-19T10:00:00.000Z".to_string(),
+        note: Some("Такси домой".to_string()),
+        tags: Vec::new(),
+        transfer_group_id: None,
+        status: TransactionStatus::Confirmed,
+        origin: "mobile".to_string(),
+        updated_at: "2026-12-19T10:00:00.000Z".to_string(),
+        deleted_at: None,
+    };
+    store.upsert_transaction(&coffee_tx).unwrap();
+    store.upsert_transaction(&newer_other).unwrap();
+
+    for query in ["Кофе", "кофе", "КОФЕ", "продукты", "ПРОДУКТЫ", "завтрак"]
+    {
+        let hits = store
+            .list_transactions(&TransactionFilter {
+                search_text: Some(query.to_string()),
+                limit: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 1, "query '{query}' must match Cyrillic row");
+        assert_eq!(hits[0].id, coffee_tx.id);
+    }
+}
+
+#[test]
+fn store_root_category_kind_change_and_delete_guard_active_children() {
+    let store = Store::open_in_memory().unwrap();
+    let root = Category {
+        id: "019b3500-0000-7000-8000-000000002f01".to_string(),
+        parent_id: None,
+        name: "Mixed".to_string(),
+        kind: CategoryKind::Both,
+        color: None,
+        icon: None,
+        updated_at: "2026-12-19T08:00:00.000Z".to_string(),
+        deleted_at: None,
+    };
+    let child_exp = Category {
+        id: "019b3500-0000-7000-8000-000000002f02".to_string(),
+        parent_id: Some(root.id.clone()),
+        name: "Groceries".to_string(),
+        kind: CategoryKind::Expense,
+        color: None,
+        icon: None,
+        updated_at: "2026-12-19T08:01:00.000Z".to_string(),
+        deleted_at: None,
+    };
+    let child_inc = Category {
+        id: "019b3500-0000-7000-8000-000000002f03".to_string(),
+        parent_id: Some(root.id.clone()),
+        name: "Cashback".to_string(),
+        kind: CategoryKind::Income,
+        color: None,
+        icon: None,
+        updated_at: "2026-12-19T08:02:00.000Z".to_string(),
+        deleted_at: None,
+    };
+    store.upsert_category(&root).unwrap();
+    store.upsert_category(&child_exp).unwrap();
+    store.upsert_category(&child_inc).unwrap();
+
+    // Narrowing root kind to Expense conflicts with active Income child.
+    let mut narrowed = root.clone();
+    narrowed.kind = CategoryKind::Expense;
+    narrowed.updated_at = "2026-12-19T09:00:00.000Z".to_string();
+    let err = store.upsert_category(&narrowed).unwrap_err();
+    assert_eq!(err.domain_code(), Some("category_kind_mismatch"));
+
+    // Soft-deleting root while children are active must be rejected.
+    let del_err = store
+        .soft_delete_category(&root.id, "2026-12-19T09:01:00.000Z".to_string())
+        .unwrap_err();
+    assert_eq!(del_err.domain_code(), Some("category_has_active_children"));
+
+    // After soft-deleting incompatible child, narrowing root kind succeeds;
+    // after soft-deleting all children, deleting the root succeeds.
+    store
+        .soft_delete_category(&child_inc.id, "2026-12-19T09:02:00.000Z".to_string())
+        .unwrap();
+    store.upsert_category(&narrowed).unwrap();
+    store
+        .soft_delete_category(&child_exp.id, "2026-12-19T09:03:00.000Z".to_string())
+        .unwrap();
+    let deleted_root = store
+        .soft_delete_category(&root.id, "2026-12-19T09:04:00.000Z".to_string())
+        .unwrap();
+    assert!(deleted_root.deleted_at.is_some());
+}

@@ -1,12 +1,13 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use rune::{AppHandle, TextEdit};
+use rune::{AppHandle, SecretInput, TextEdit};
 use runecash_domain::{
     Account, AccountBalance, Category, CategoryKind, PeriodReport, SnapshotV1, Transaction,
-    TransactionStatus, TransactionType, calc_has_operator, eval_calc_expression, format_minor,
-    format_minor_plain, format_utc_ms, month_bounds_utc, new_uuidv7, now_utc_ms,
-    now_utc_rfc3339_ms, parse_minor, parse_utc_ms, shift_timestamp_ms, split_utc_parts,
+    TransactionStatus, TransactionType, advance_updated_at, calc_has_operator,
+    eval_calc_expression, format_minor, format_minor_plain, format_utc_ms, month_bounds_utc,
+    new_uuidv7, now_utc_ms, now_utc_rfc3339_ms, parse_minor, parse_utc_ms, shift_timestamp_ms,
+    split_utc_parts,
 };
 use runecash_store::{
     AutofillSuggestion, Store, SyncState, TransactionFilter, seed_starter_if_empty,
@@ -137,7 +138,7 @@ pub struct AppState {
     pub cat_editor_error: Option<String>,
     pub snapshot_path_edit: TextEdit,
     pub sync_url_edit: TextEdit,
-    pub sync_token_edit: TextEdit,
+    pub sync_token_edit: SecretInput,
     pub sync_device_edit: TextEdit,
     pub sync_in_flight: bool,
 }
@@ -210,7 +211,8 @@ impl AppState {
             history_txs: Vec::new(),
             period_report: PeriodReport::default(),
             sync_url_edit: TextEdit::new(sync_state.server_url.clone().unwrap_or_default()),
-            sync_token_edit: TextEdit::new(sync_state.auth_token.clone().unwrap_or_default()),
+            sync_token_edit: SecretInput::new(sync_state.auth_token.clone().unwrap_or_default())
+                .single_line(),
             sync_device_edit: TextEdit::new(sync_state.device_id.clone()),
             sync_state,
             outbox_count: 0,
@@ -741,6 +743,7 @@ impl AppState {
         let new_status = modal.status;
         if let Ok(Some(mut tx)) = self.store.get_transaction(&tx_id) {
             let status_changed = tx.status != new_status;
+            let prev_updated = tx.updated_at.clone();
             tx.amount_minor = amount_minor;
             tx.note = if note_text.is_empty() {
                 None
@@ -748,7 +751,8 @@ impl AppState {
                 Some(note_text)
             };
             tx.status = new_status;
-            tx.updated_at = now_utc_rfc3339_ms();
+            let now = now_utc_rfc3339_ms();
+            tx.updated_at = advance_updated_at(&prev_updated, &now).unwrap_or(now);
             // Transfer legs share their status: confirming or re-drafting one leg must
             // update its sibling atomically or the two account balances diverge.
             let result = if tx.transfer_group_id.is_some() {
@@ -1074,7 +1078,7 @@ impl AppState {
             return false;
         }
         let url = self.sync_url_edit.text.trim().to_string();
-        let token = self.sync_token_edit.text.trim().to_string();
+        let token = self.sync_token_edit.expose_secret(|s| s.trim().to_string());
         let device = self.sync_device_edit.text.trim().to_string();
         if !url.is_empty()
             && let Err(err) = validate_server_url(&url)
@@ -1093,6 +1097,11 @@ impl AppState {
         ) {
             Ok(st) => {
                 self.sync_state = st;
+                self.outbox_count = self.store.outbox_count().unwrap_or(self.outbox_count);
+                self.outbox_rejected = self
+                    .store
+                    .outbox_rejected_count()
+                    .unwrap_or(self.outbox_rejected);
                 self.set_toast("Sync settings saved", false);
                 true
             }

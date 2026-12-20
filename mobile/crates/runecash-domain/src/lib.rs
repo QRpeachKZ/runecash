@@ -13,9 +13,9 @@ pub use money::{
 };
 pub use snapshot::{SNAPSHOT_SCHEMA_VERSION, SnapshotV1};
 pub use time::{
-    CLOCK_SKEW_THRESHOLD_MS, evaluate_clock_skew, evaluate_clock_skew_strs, format_utc_ms,
-    month_bounds_utc, now_utc_ms, now_utc_rfc3339_ms, parse_utc_ms, shift_timestamp_ms,
-    split_utc_parts, validate_timestamp,
+    CLOCK_SKEW_THRESHOLD_MS, advance_updated_at, evaluate_clock_skew, evaluate_clock_skew_strs,
+    format_utc_ms, month_bounds_utc, now_utc_ms, now_utc_rfc3339_ms, parse_utc_ms,
+    shift_timestamp_ms, split_utc_parts, validate_timestamp,
 };
 pub use types::{
     Account, AccountBalance, Category, CategoryKind, CategoryReportRow, CurrencyReport,

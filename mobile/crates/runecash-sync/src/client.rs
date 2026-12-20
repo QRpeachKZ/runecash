@@ -279,8 +279,8 @@ impl SyncClient {
             summary.last_server_time = Some(push_resp.server_time.clone());
 
             let mut acked = Vec::new();
+            let mut superseded = Vec::new();
             let mut rejected = Vec::new();
-            let mut superseded_candidates: Vec<(SyncEntityType, String, i64)> = Vec::new();
 
             for item in &push_resp.results {
                 let Some(&local_rev) = rev_map.get(&(item.entity_type, item.entity_id.clone()))
@@ -298,14 +298,12 @@ impl SyncClient {
                     }
                     SyncPushResultStatus::Superseded => {
                         summary.superseded += 1;
-                        acked.push((item.entity_type, item.entity_id.clone(), local_rev));
-                        if let Some(seq) = item.server_seq {
-                            superseded_candidates.push((
-                                item.entity_type,
-                                item.entity_id.clone(),
-                                seq,
-                            ));
-                        }
+                        superseded.push((
+                            item.entity_type,
+                            item.entity_id.clone(),
+                            local_rev,
+                            item.server_seq,
+                        ));
                     }
                     SyncPushResultStatus::Rejected => {
                         summary.rejected += 1;
@@ -324,22 +322,20 @@ impl SyncClient {
                 }
             }
 
-            let removed = store.finish_push_batch_for_cycle(cycle, &acked, &rejected)?;
-            // A superseded item only converges via re-pull when its outbox row was actually
-            // removed (local_rev matched). If the user edited the entity while the request
-            // was in flight, the row survives with a newer local_rev and Pull LWW must keep
-            // that newer local state instead of overwriting it with the server winner.
-            for (entity_type, entity_id, seq) in superseded_candidates {
-                if store.outbox_local_rev(entity_type, &entity_id)?.is_none() {
-                    summary.min_superseded_seq = Some(
-                        summary
-                            .min_superseded_seq
-                            .map_or(seq, |current| current.min(seq)),
-                    );
-                }
+            // Atomically removes matching local_rev outbox rows AND persists
+            // `repair_pull_from_seq` when any removed superseded row lies at or below
+            // `last_synced_seq` (surviving a network failure between Push and Pull).
+            let commit =
+                store.finish_push_batch_for_cycle(cycle, &acked, &superseded, &rejected)?;
+            if let Some(seq) = commit.min_superseded_seq {
+                summary.min_superseded_seq = Some(
+                    summary
+                        .min_superseded_seq
+                        .map_or(seq, |current| current.min(seq)),
+                );
             }
             // Prevent infinite loop if server returned zero actionable items for the batch.
-            if removed == 0 && rejected.is_empty() {
+            if commit.removed == 0 && rejected.is_empty() {
                 break;
             }
         }
@@ -376,7 +372,14 @@ impl SyncClient {
     ) -> Result<PullSummary, SyncError> {
         let state = store.get_sync_state()?;
         let stored_cursor = state.last_synced_seq.max(0);
-        let mut cursor = start_override.map(|s| s.max(0)).unwrap_or(stored_cursor);
+        let mut start_cursor = stored_cursor;
+        if let Some(persisted_repair) = state.repair_pull_from_seq {
+            start_cursor = start_cursor.min(persisted_repair.max(0));
+        }
+        if let Some(override_seq) = start_override {
+            start_cursor = start_cursor.min(override_seq.max(0));
+        }
+        let mut cursor = start_cursor;
         let mut summary = PullSummary {
             next_seq: stored_cursor,
             ..Default::default()
@@ -427,6 +430,7 @@ impl SyncClient {
             cycle,
             &buffered,
             final_next_seq.max(stored_cursor),
+            start_cursor,
         )?;
         summary.applied += stats.applied;
         summary.kept_local_dirty += stats.kept_local_dirty;

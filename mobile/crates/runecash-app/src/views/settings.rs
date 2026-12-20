@@ -7,8 +7,8 @@ use crate::i18n::{Copy, Language};
 #[cfg(target_os = "android")]
 use crate::kit::secondary_button_with_tx;
 use crate::kit::{
-    badge, card, labeled_input, pill_chip, primary_button, screen_title, secondary_button,
-    section_heading, segmented_item, small_button,
+    badge, card, labeled_input, labeled_secret_input, pill_chip, primary_button, screen_title,
+    secondary_button, section_heading, segmented_item, small_button,
 };
 use crate::state::AppState;
 use crate::theme::{ThemeMode, ThemePalette, control, radius, space, type_scale};
@@ -195,11 +195,13 @@ fn snapshot_buttons_saf(p: &ThemePalette, t: &Copy) -> El {
                 t.import_snapshot,
                 p,
                 |_s: &mut AppState, tx: &mut Tx| {
+                    // Leave filters empty on Android ACTION_OPEN_DOCUMENT so Rune passes `*/*`
+                    // and DocumentsUI never greys out `.json` files classified by providers as
+                    // `text/plain` or `application/octet-stream`; JSON is validated strictly on read.
                     let options = FileDialogOptions {
                         title: t.import_snapshot.to_string(),
                         ..Default::default()
-                    }
-                    .filter("JSON", &["json"]);
+                    };
                     tx.pick_file(options, |s: &mut AppState, result, _tx| match result {
                         Ok(Some(handle)) => s.import_snapshot_from_handle(handle),
                         Ok(None) => {}
@@ -279,13 +281,16 @@ fn build_sync_card(s: &AppState, p: &ThemePalette, t: &Copy) -> El {
             p,
             |s: &mut AppState| &mut s.sync_url_edit,
         ))
-        .child(labeled_input(
+        .child(labeled_secret_input(
             "sync-token-input",
             t.token_label,
             "Bearer token...",
             &s.sync_token_edit,
             p,
             |s: &mut AppState| &mut s.sync_token_edit,
+            |s: &mut AppState| {
+                s.sync_token_edit.toggle_visibility();
+            },
         ))
         .child(labeled_input(
             "sync-device-input",
@@ -383,6 +388,7 @@ fn build_category_editor_card(s: &AppState, p: &ThemePalette, t: &Copy) -> El {
                 .center_y()
                 .child(
                     text_input(&s.new_root_cat_name, type_scale::BODY)
+                        .single_line()
                         .key("cat-new-root-name")
                         .label("New root category")
                         .placeholder(t.new_root_cat_ph, p.text_muted)
@@ -399,7 +405,7 @@ fn build_category_editor_card(s: &AppState, p: &ThemePalette, t: &Copy) -> El {
                 .child(primary_button(
                     "cat-new-root-submit",
                     t.add_btn,
-                    p.text_primary,
+                    p.accent_agent,
                     p,
                     |s: &mut AppState| s.add_root_category(),
                 )),

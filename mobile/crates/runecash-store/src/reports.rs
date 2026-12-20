@@ -309,35 +309,29 @@ impl Store {
                 clauses.push(format!("t.origin = ?{}", bind.len()));
             }
         }
-        if let Some(ref q) = filter.search_text {
-            let trimmed = q.trim();
-            if !trimmed.is_empty() {
-                let pat = format!("%{}%", trimmed.to_lowercase());
-                bind.push(SqlValue::Text(pat));
-                let idx = bind.len();
-                clauses.push(format!(
-                    "(LOWER(COALESCE(t.note, '')) LIKE ?{idx}
-                      OR LOWER(t.tags) LIKE ?{idx}
-                      OR LOWER(COALESCE(c.name, '')) LIKE ?{idx}
-                      OR LOWER(COALESCE(p.name, '')) LIKE ?{idx}
-                      OR CAST(t.amount_minor / 100 AS TEXT) LIKE ?{idx})"
-                ));
-            }
-        }
+        // SQLite's built-in LOWER() is ASCII-only, so Cyrillic/Unicode queries (e.g. "Кофе" <-> "кофе")
+        // are filtered in Rust with full Unicode case folding before applying `filter.limit`.
+        let search_needle = filter
+            .search_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
 
         let where_sql = if clauses.is_empty() {
             String::new()
         } else {
             format!("WHERE {}", clauses.join(" AND "))
         };
-        let limit_sql = match filter.limit {
-            Some(n) => format!("LIMIT {n}"),
-            None => String::new(),
+        let limit_sql = match (search_needle.is_some(), filter.limit) {
+            (false, Some(n)) => format!("LIMIT {n}"),
+            _ => String::new(),
         };
 
         let sql = format!(
             "SELECT t.id, t.account_id, t.category_id, t.type, t.amount_minor, t.occurred_at,
-                    t.note, t.tags, t.transfer_group_id, t.status, t.origin, t.updated_at, t.deleted_at
+                    t.note, t.tags, t.transfer_group_id, t.status, t.origin, t.updated_at, t.deleted_at,
+                    c.name, p.name
              FROM transactions t
              LEFT JOIN categories c ON c.id = t.category_id
              LEFT JOIN categories p ON p.id = c.parent_id
@@ -346,10 +340,39 @@ impl Store {
              {limit_sql}"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(bind.iter()), row_to_transaction)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(bind.iter()), |r| {
+            let tx = row_to_transaction(r)?;
+            let cat_name: Option<String> = r.get(13)?;
+            let parent_name: Option<String> = r.get(14)?;
+            Ok((tx, cat_name, parent_name))
+        })?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row?);
+            let (tx, cat_name, parent_name) = row?;
+            if let Some(ref needle) = search_needle {
+                let note_hit = tx
+                    .note
+                    .as_deref()
+                    .is_some_and(|n| n.to_lowercase().contains(needle));
+                let tag_hit = tx.tags.iter().any(|t| t.to_lowercase().contains(needle));
+                let cat_hit = cat_name
+                    .as_deref()
+                    .is_some_and(|n| n.to_lowercase().contains(needle));
+                let parent_hit = parent_name
+                    .as_deref()
+                    .is_some_and(|n| n.to_lowercase().contains(needle));
+                let amt_hit = (tx.amount_minor / 100).to_string().contains(needle)
+                    || runecash_domain::format_minor_plain(tx.amount_minor).contains(needle);
+                if !(note_hit || tag_hit || cat_hit || parent_hit || amt_hit) {
+                    continue;
+                }
+            }
+            out.push(tx);
+            if let Some(limit) = filter.limit
+                && out.len() >= limit
+            {
+                break;
+            }
         }
         Ok(out)
     }

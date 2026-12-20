@@ -1,6 +1,6 @@
 //! Reusable Rune UI kit primitives built strictly from `theme.rs` tokens.
 
-use rune::{Color, El, TextEdit, Tx, col, el, row, text, text_input};
+use rune::{Color, El, SecretInput, TextEdit, Tx, col, el, row, secret_input, text, text_input};
 
 use crate::theme::{ThemePalette, control, radius, space, type_scale};
 
@@ -81,6 +81,12 @@ pub fn primary_button<S: 'static>(
     on_press: impl Fn(&mut S) + 'static,
 ) -> El {
     let label_str = label.into();
+    // Avoid white-on-white contrast in Dark mode when a caller passes `p.text_primary` as fill.
+    let fg = if bg == p.text_primary {
+        p.bg_canvas
+    } else {
+        p.text_on_accent
+    };
     row()
         .key(key.into())
         .role("button")
@@ -91,11 +97,7 @@ pub fn primary_button<S: 'static>(
         .fill(bg)
         .center()
         .on_press(on_press)
-        .child(
-            text(label_str)
-                .font(type_scale::BODY_STRONG)
-                .color(p.text_on_accent),
-        )
+        .child(text(label_str).font(type_scale::BODY_STRONG).color(fg))
 }
 
 pub fn secondary_button<S: 'static>(
@@ -252,6 +254,7 @@ pub fn labeled_input<S: 'static>(
         )
         .child(
             text_input(edit, type_scale::BODY)
+                .single_line()
                 .key(key.into())
                 .label(label_str)
                 .placeholder(placeholder.into(), p.text_muted)
@@ -264,6 +267,59 @@ pub fn labeled_input<S: 'static>(
                 .fill(p.bg_canvas)
                 .border(1.0, p.border_strong)
                 .on_edit(lens),
+        )
+}
+
+/// Masked single-line secret input (e.g. Bearer token) with an explicit Show/Hide toggle.
+pub fn labeled_secret_input<S: 'static>(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    placeholder: impl Into<String>,
+    edit: &SecretInput,
+    p: &ThemePalette,
+    lens: impl for<'a> Fn(&'a mut S) -> &'a mut SecretInput + 'static,
+    on_toggle: impl Fn(&mut S) + 'static,
+) -> El {
+    let key_str = key.into();
+    let toggle_key = format!("{key_str}-toggle");
+    let label_str = label.into();
+    let toggle_label = if edit.is_revealed() { "Hide" } else { "Show" };
+    col()
+        .w_full()
+        .gap(space::XS)
+        .child(
+            text(label_str.clone())
+                .font(type_scale::CAPTION)
+                .color(p.text_secondary),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(space::XS)
+                .center_y()
+                .child(
+                    secret_input(edit, type_scale::BODY)
+                        .key(key_str)
+                        .label(label_str)
+                        .placeholder(placeholder.into(), p.text_muted)
+                        .color(p.text_primary)
+                        .grow(1.0)
+                        .h(control::HEIGHT)
+                        .px(space::MD)
+                        .py(10.0)
+                        .radius(radius::MD)
+                        .fill(p.bg_canvas)
+                        .border(1.0, p.border_strong)
+                        .on_secret_edit(lens),
+                )
+                .child(small_button(
+                    toggle_key,
+                    toggle_label,
+                    p.text_secondary,
+                    p.bg_elevated,
+                    p,
+                    on_toggle,
+                )),
         )
 }
 

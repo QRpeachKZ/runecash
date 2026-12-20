@@ -3,8 +3,8 @@ use std::path::Path;
 
 use runecash_domain::{
     Account, Category, CategoryKind, DomainError, SyncEntityPayload, SyncEntityType,
-    SyncPullChange, Transaction, TransactionStatus, TransactionType, new_uuidv7,
-    validate_device_id, validate_timestamp, validate_transfer_pair,
+    SyncPullChange, Transaction, TransactionStatus, TransactionType, advance_updated_at,
+    new_uuidv7, validate_device_id, validate_timestamp, validate_transfer_pair,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction as SqlTx, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -91,6 +91,17 @@ pub struct SyncState {
     pub last_clock_skew_ms: u64,
     pub last_sync_at: Option<String>,
     pub last_sync_error: Option<String>,
+    #[serde(default)]
+    pub repair_pull_from_seq: Option<i64>,
+}
+
+/// Result of committing a push batch inside an `IMMEDIATE` SQLite transaction.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PushBatchCommit {
+    pub removed: usize,
+    /// Lowest `server_seq` among superseded items whose outbox row was actually deleted
+    /// (i.e., `local_rev` matched with no newer in-flight local edit).
+    pub min_superseded_seq: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,7 +229,7 @@ impl Store {
             .get_account(id)?
             .ok_or_else(|| StoreError::NotFound(format!("Account '{id}'")))?;
         acc.archived_at = archived_at;
-        acc.updated_at = updated_at;
+        acc.updated_at = advance_updated_at(&acc.updated_at, &updated_at)?;
         self.upsert_account(&acc)?;
         Ok(acc)
     }
@@ -228,8 +239,9 @@ impl Store {
         let mut acc = self
             .get_account(id)?
             .ok_or_else(|| StoreError::NotFound(format!("Account '{id}'")))?;
-        acc.deleted_at = Some(deleted_at.clone());
-        acc.updated_at = deleted_at;
+        let next_updated = advance_updated_at(&acc.updated_at, &deleted_at)?;
+        acc.deleted_at = Some(deleted_at);
+        acc.updated_at = next_updated;
         self.upsert_account(&acc)?;
         Ok(acc)
     }
@@ -284,12 +296,36 @@ impl Store {
         deleted_at: String,
     ) -> Result<Category, StoreError> {
         validate_timestamp(&deleted_at)?;
-        let mut cat = self
-            .get_category(id)?
+        let tx = SqlTx::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let mut cat: Category = tx
+            .query_row(
+                "SELECT id, parent_id, name, kind, color, icon, updated_at, deleted_at
+                 FROM categories WHERE id = ?1",
+                [id],
+                row_to_category,
+            )
+            .optional()?
             .ok_or_else(|| StoreError::NotFound(format!("Category '{id}'")))?;
-        cat.deleted_at = Some(deleted_at.clone());
-        cat.updated_at = deleted_at;
-        self.upsert_category(&cat)?;
+        if cat.parent_id.is_none() {
+            let active_children: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM categories WHERE parent_id = ?1 AND deleted_at IS NULL",
+                [id],
+                |r| r.get(0),
+            )?;
+            if active_children > 0 {
+                return Err(StoreError::Domain(DomainError::new(
+                    "category_has_active_children",
+                    "Cannot delete root category with active subcategories; delete subcategories first",
+                )));
+            }
+        }
+        let next_updated = advance_updated_at(&cat.updated_at, &deleted_at)?;
+        cat.deleted_at = Some(deleted_at);
+        cat.updated_at = next_updated;
+        validate_category_in_tx(&tx, &cat)?;
+        upsert_category_tx(&tx, &cat)?;
+        enqueue_outbox_tx(&tx, SyncEntityType::Category, &cat.id, &cat.updated_at)?;
+        tx.commit()?;
         Ok(cat)
     }
 
@@ -361,8 +397,9 @@ impl Store {
         let mut item = self
             .get_transaction(id)?
             .ok_or_else(|| StoreError::NotFound(format!("Transaction '{id}'")))?;
-        item.deleted_at = Some(deleted_at.clone());
-        item.updated_at = deleted_at;
+        let next_updated = advance_updated_at(&item.updated_at, &deleted_at)?;
+        item.deleted_at = Some(deleted_at);
+        item.updated_at = next_updated;
         self.upsert_transaction(&item)?;
         Ok(item)
     }
@@ -375,14 +412,15 @@ impl Store {
         deleted_at: String,
     ) -> Result<usize, StoreError> {
         validate_timestamp(&deleted_at)?;
-        let sql_tx = self.conn.unchecked_transaction()?;
+        let sql_tx = SqlTx::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let mut legs = load_transfer_pair_tx(&sql_tx, group_id)?;
         if legs.is_empty() {
             return Err(StoreError::NotFound(format!("Transfer group '{group_id}'")));
         }
         for leg in &mut legs {
+            let next_updated = advance_updated_at(&leg.updated_at, &deleted_at)?;
             leg.deleted_at = Some(deleted_at.clone());
-            leg.updated_at = deleted_at.clone();
+            leg.updated_at = next_updated;
             upsert_transaction_tx(&sql_tx, leg)?;
             enqueue_outbox_tx(
                 &sql_tx,
@@ -396,40 +434,78 @@ impl Store {
         Ok(updated)
     }
 
-    /// Upserts one transfer leg; when `propagate_status` is set, the sibling leg receives
-    /// the same status and `updated_at` in the same transaction (confirming a draft
-    /// transfer must confirm both legs, otherwise balances diverge).
+    /// Upserts one transfer leg inside one `IMMEDIATE` transaction.
+    /// - Always enforces strictly monotonic `updated_at` relative to the prior row.
+    /// - When `propagate_status` is set, propagates `status` to the sibling leg.
+    /// - When both legs' accounts share the same currency, propagates `amount_minor` to the
+    ///   sibling leg so editing a same-currency transfer cannot silently create or destroy money.
+    ///   Cross-currency transfer legs stay independently editable.
     pub fn update_transfer_leg(
         &self,
         leg: &Transaction,
         propagate_status: bool,
     ) -> Result<(), StoreError> {
         leg.validate()?;
-        let sql_tx = self.conn.unchecked_transaction()?;
+        let sql_tx = SqlTx::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         validate_tx_origin_and_fks(&sql_tx, leg)?;
-        upsert_transaction_tx(&sql_tx, leg)?;
+
+        let mut updated_leg = leg.clone();
+        let prev_leg_updated: Option<String> = sql_tx
+            .query_row(
+                "SELECT updated_at FROM transactions WHERE id = ?1",
+                [&updated_leg.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(prev_ts) = prev_leg_updated {
+            updated_leg.updated_at = advance_updated_at(&prev_ts, &updated_leg.updated_at)?;
+        }
+
+        upsert_transaction_tx(&sql_tx, &updated_leg)?;
         enqueue_outbox_tx(
             &sql_tx,
             SyncEntityType::Transaction,
-            &leg.id,
-            &leg.updated_at,
+            &updated_leg.id,
+            &updated_leg.updated_at,
         )?;
-        if propagate_status && let Some(group_id) = &leg.transfer_group_id {
+
+        if let Some(group_id) = &updated_leg.transfer_group_id {
+            let leg_currency: String = sql_tx.query_row(
+                "SELECT currency FROM accounts WHERE id = ?1",
+                [&updated_leg.account_id],
+                |r| r.get(0),
+            )?;
             let siblings = load_transfer_pair_tx(&sql_tx, group_id)?;
-            for sibling in siblings {
-                if sibling.id == leg.id {
+            for mut sibling in siblings {
+                if sibling.id == updated_leg.id {
                     continue;
                 }
-                let mut sibling = sibling;
-                sibling.status = leg.status;
-                sibling.updated_at = leg.updated_at.clone();
-                upsert_transaction_tx(&sql_tx, &sibling)?;
-                enqueue_outbox_tx(
-                    &sql_tx,
-                    SyncEntityType::Transaction,
-                    &sibling.id,
-                    &sibling.updated_at,
+                let sibling_currency: String = sql_tx.query_row(
+                    "SELECT currency FROM accounts WHERE id = ?1",
+                    [&sibling.account_id],
+                    |r| r.get(0),
                 )?;
+                let same_currency = sibling_currency == leg_currency;
+                let amount_differs =
+                    same_currency && sibling.amount_minor != updated_leg.amount_minor;
+                let status_differs = propagate_status && sibling.status != updated_leg.status;
+                if amount_differs || status_differs {
+                    if same_currency {
+                        sibling.amount_minor = updated_leg.amount_minor;
+                    }
+                    if propagate_status {
+                        sibling.status = updated_leg.status;
+                    }
+                    sibling.updated_at =
+                        advance_updated_at(&sibling.updated_at, &updated_leg.updated_at)?;
+                    upsert_transaction_tx(&sql_tx, &sibling)?;
+                    enqueue_outbox_tx(
+                        &sql_tx,
+                        SyncEntityType::Transaction,
+                        &sibling.id,
+                        &sibling.updated_at,
+                    )?;
+                }
             }
         }
         sql_tx.commit()?;
@@ -473,15 +549,18 @@ impl Store {
     }
 
     /// Reads up to `limit` pending outbox entries (non-rejected first, in topological order).
-    /// Child categories are selected only once their parent is no longer pending in the
-    /// outbox, and roots rank before children BEFORE the LIMIT is applied: otherwise a
-    /// batch cut between a child and its not-yet-acked parent gets the child rejected by
-    /// the server with no automatic retry.
+    /// Dependency barriers enforced in SQL BEFORE `LIMIT`:
+    /// - Level-2 child categories wait until their parent category is no longer pending in `sync_outbox`.
+    /// - Transactions wait until their `account_id` and non-null `category_id` are no longer pending in `sync_outbox`.
+    ///
+    /// This prevents a batch cut (or starter seed / snapshot bootstrap) from sending dependents ahead
+    /// of unacked parents and getting them permanently marked rejected with `foreign_key_missing`.
     pub fn pending_outbox_batch(&self, limit: usize) -> Result<Vec<OutboxEntry>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT o.entity_type, o.entity_id, o.queued_updated_at, o.local_rev, o.last_error_code, o.last_error_message
              FROM sync_outbox o
              LEFT JOIN categories c ON o.entity_type = 'category' AND c.id = o.entity_id
+             LEFT JOIN transactions t ON o.entity_type = 'transaction' AND t.id = o.entity_id
              WHERE o.last_error_code IS NULL
                AND (
                  o.entity_type != 'category'
@@ -489,6 +568,22 @@ impl Store {
                  OR NOT EXISTS (
                    SELECT 1 FROM sync_outbox p
                    WHERE p.entity_type = 'category' AND p.entity_id = c.parent_id
+                 )
+               )
+               AND (
+                 o.entity_type != 'transaction'
+                 OR (
+                   NOT EXISTS (
+                     SELECT 1 FROM sync_outbox a
+                     WHERE a.entity_type = 'account' AND a.entity_id = t.account_id
+                   )
+                   AND (
+                     t.category_id IS NULL
+                     OR NOT EXISTS (
+                       SELECT 1 FROM sync_outbox cat
+                       WHERE cat.entity_type = 'category' AND cat.entity_id = t.category_id
+                     )
+                   )
                  )
                )
              ORDER BY
@@ -579,36 +674,79 @@ impl Store {
         acked: &[(SyncEntityType, String, i64)],
         rejected: &[(SyncEntityType, String, i64, String, Option<String>)],
     ) -> Result<usize, StoreError> {
-        self.finish_push_batch_inner(None, acked, rejected)
+        Ok(self
+            .finish_push_batch_inner(None, acked, &[], rejected)?
+            .removed)
     }
 
     /// Like `finish_push_batch`, but verifies inside the same `IMMEDIATE` SQLite write
-    /// transaction that the sync server configuration has not changed since `token` was issued.
+    /// transaction that the sync server configuration has not changed since `token` was issued,
+    /// and atomically persists `repair_pull_from_seq` when any superseded item whose `local_rev`
+    /// still matched has a winning `server_seq <= last_synced_seq`.
     pub fn finish_push_batch_for_cycle(
         &self,
         token: &SyncCycleToken,
         acked: &[(SyncEntityType, String, i64)],
+        superseded: &[(SyncEntityType, String, i64, Option<i64>)],
         rejected: &[(SyncEntityType, String, i64, String, Option<String>)],
-    ) -> Result<usize, StoreError> {
-        self.finish_push_batch_inner(Some(token), acked, rejected)
+    ) -> Result<PushBatchCommit, StoreError> {
+        self.finish_push_batch_inner(Some(token), acked, superseded, rejected)
     }
 
     fn finish_push_batch_inner(
         &self,
         token: Option<&SyncCycleToken>,
         acked: &[(SyncEntityType, String, i64)],
+        superseded: &[(SyncEntityType, String, i64, Option<i64>)],
         rejected: &[(SyncEntityType, String, i64, String, Option<String>)],
-    ) -> Result<usize, StoreError> {
+    ) -> Result<PushBatchCommit, StoreError> {
         let tx = SqlTx::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         if let Some(tok) = token {
             verify_sync_cycle_tx(&tx, tok)?;
         }
-        let mut removed = 0usize;
+        let mut commit = PushBatchCommit::default();
         for (etype, eid, local_rev) in acked {
-            removed += tx.execute(
+            commit.removed += tx.execute(
                 "DELETE FROM sync_outbox WHERE entity_type = ?1 AND entity_id = ?2 AND local_rev = ?3",
                 params![etype.as_str(), eid, local_rev],
             )?;
+        }
+        for (etype, eid, local_rev, server_seq) in superseded {
+            let deleted = tx.execute(
+                "DELETE FROM sync_outbox WHERE entity_type = ?1 AND entity_id = ?2 AND local_rev = ?3",
+                params![etype.as_str(), eid, local_rev],
+            )?;
+            commit.removed += deleted;
+            // Only record a repair pull when THIS local_rev was actually removed (no newer
+            // in-flight local edit bumped local_rev while the push was in flight).
+            if deleted > 0
+                && let Some(seq) = *server_seq
+            {
+                commit.min_superseded_seq = Some(
+                    commit
+                        .min_superseded_seq
+                        .map_or(seq, |current| current.min(seq)),
+                );
+            }
+        }
+        if let Some(min_seq) = commit.min_superseded_seq {
+            let stored_cursor: i64 = tx.query_row(
+                "SELECT last_synced_seq FROM sync_state WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )?;
+            if min_seq <= stored_cursor {
+                let repair_from = min_seq.saturating_sub(1);
+                tx.execute(
+                    "UPDATE sync_state
+                     SET repair_pull_from_seq = CASE
+                         WHEN repair_pull_from_seq IS NULL THEN ?1
+                         ELSE MIN(repair_pull_from_seq, ?1)
+                     END
+                     WHERE id = 1",
+                    [repair_from],
+                )?;
+            }
         }
         for (etype, eid, local_rev, code, msg) in rejected {
             tx.execute(
@@ -619,7 +757,7 @@ impl Store {
             )?;
         }
         tx.commit()?;
-        Ok(removed)
+        Ok(commit)
     }
 
     /// Queues every local entity (accounts, categories, transactions, including tombstones) into
@@ -638,19 +776,20 @@ impl Store {
         changes: &[SyncPullChange],
         next_seq: i64,
     ) -> Result<PullApplyStats, StoreError> {
-        self.apply_pulled_changes_inner(None, changes, next_seq)
+        self.apply_pulled_changes_inner(None, changes, next_seq, None)
     }
 
     /// Like `apply_pulled_changes`, but verifies inside the same `IMMEDIATE` SQLite write
     /// transaction that the sync server configuration still matches `token` before applying
-    /// changes or advancing `last_synced_seq`.
+    /// changes, advancing `last_synced_seq`, and clearing any satisfied `repair_pull_from_seq`.
     pub fn apply_pulled_changes_for_cycle(
         &self,
         token: &SyncCycleToken,
         changes: &[SyncPullChange],
         next_seq: i64,
+        pulled_from_seq: i64,
     ) -> Result<PullApplyStats, StoreError> {
-        self.apply_pulled_changes_inner(Some(token), changes, next_seq)
+        self.apply_pulled_changes_inner(Some(token), changes, next_seq, Some(pulled_from_seq))
     }
 
     fn apply_pulled_changes_inner(
@@ -658,6 +797,7 @@ impl Store {
         token: Option<&SyncCycleToken>,
         changes: &[SyncPullChange],
         next_seq: i64,
+        pulled_from_seq: Option<i64>,
     ) -> Result<PullApplyStats, StoreError> {
         let mut ordered: Vec<&SyncPullChange> = changes.iter().collect();
         ordered.sort_by_key(|c| (c.payload.topological_tier(), c.server_seq));
@@ -767,10 +907,23 @@ impl Store {
             }
         }
 
-        tx.execute(
-            "UPDATE sync_state SET last_synced_seq = MAX(last_synced_seq, ?1) WHERE id = 1",
-            [next_seq],
-        )?;
+        if let Some(pulled_from) = pulled_from_seq {
+            tx.execute(
+                "UPDATE sync_state
+                 SET last_synced_seq = MAX(last_synced_seq, ?1),
+                     repair_pull_from_seq = CASE
+                         WHEN repair_pull_from_seq IS NOT NULL AND repair_pull_from_seq >= ?2 THEN NULL
+                         ELSE repair_pull_from_seq
+                     END
+                 WHERE id = 1",
+                params![next_seq, pulled_from],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE sync_state SET last_synced_seq = MAX(last_synced_seq, ?1) WHERE id = 1",
+                [next_seq],
+            )?;
+        }
         tx.commit()?;
         Ok(stats)
     }
@@ -779,7 +932,7 @@ impl Store {
         self.conn
             .query_row(
                 "SELECT last_synced_seq, device_id, server_url, auth_token, clock_skew_warning,
-                        last_clock_skew_ms, last_sync_at, last_sync_error
+                        last_clock_skew_ms, last_sync_at, last_sync_error, repair_pull_from_seq
                  FROM sync_state WHERE id = 1",
                 [],
                 |r| {
@@ -792,6 +945,7 @@ impl Store {
                         last_clock_skew_ms: r.get::<_, i64>(5)?.max(0) as u64,
                         last_sync_at: r.get(6)?,
                         last_sync_error: r.get(7)?,
+                        repair_pull_from_seq: r.get(8)?,
                     })
                 },
             )
@@ -837,7 +991,8 @@ impl Store {
                      clock_skew_warning = 0,
                      last_clock_skew_ms = 0,
                      last_sync_at = NULL,
-                     last_sync_error = NULL
+                     last_sync_error = NULL,
+                     repair_pull_from_seq = NULL
                  WHERE id = 1",
                 [],
             )?;
@@ -1068,6 +1223,20 @@ pub(crate) fn validate_category_in_tx(tx: &SqlTx<'_>, cat: &Category) -> Result<
         }
 
         cat.validate_against_parent(&parent)?;
+    } else if cat.kind != CategoryKind::Both {
+        // Changing a root category's kind must not contradict any active child's kind.
+        let incompatible_children: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM categories
+             WHERE parent_id = ?1 AND deleted_at IS NULL AND kind <> ?2",
+            params![&cat.id, cat.kind.as_str()],
+            |r| r.get(0),
+        )?;
+        if incompatible_children > 0 {
+            return Err(StoreError::Domain(DomainError::new(
+                "category_kind_mismatch",
+                "Cannot change root category kind while active subcategories have an incompatible kind",
+            )));
+        }
     }
     Ok(())
 }

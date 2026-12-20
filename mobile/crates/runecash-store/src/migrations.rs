@@ -1,6 +1,25 @@
 use rusqlite::Connection;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 1;
+pub const CURRENT_SCHEMA_VERSION: i32 = 2;
+
+const MIGRATION_0002_SYNC_REPAIR_AND_ROOT_KIND: &str = r#"
+ALTER TABLE sync_state ADD COLUMN repair_pull_from_seq INTEGER;
+
+CREATE TRIGGER IF NOT EXISTS trg_categories_update_root_kind
+BEFORE UPDATE OF kind ON categories
+WHEN NEW.parent_id IS NULL AND NEW.kind <> 'both'
+BEGIN
+    SELECT CASE
+        WHEN EXISTS (
+            SELECT 1 FROM categories
+            WHERE parent_id = NEW.id
+              AND deleted_at IS NULL
+              AND kind <> NEW.kind
+        )
+        THEN RAISE(ABORT, 'category_kind_mismatch')
+    END;
+END;
+"#;
 
 const MIGRATION_0001_INITIAL: &str = r#"
 CREATE TABLE accounts (
@@ -152,6 +171,12 @@ pub fn apply_migrations(
             "INSERT INTO sync_state (id, last_synced_seq, device_id) VALUES (1, 0, ?1)",
             [default_device_id],
         )?;
+        tx.pragma_update(None, "user_version", 1i32)?;
+        tx.commit()?;
+    }
+    if user_version < 2 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(MIGRATION_0002_SYNC_REPAIR_AND_ROOT_KIND)?;
         tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
         tx.commit()?;
     }

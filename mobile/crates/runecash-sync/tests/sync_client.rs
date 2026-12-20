@@ -583,3 +583,91 @@ fn sync_delayed_response_from_old_server_does_not_overwrite_new_server_cursor() 
     let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
     let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
 }
+
+#[test]
+fn sync_persisted_repair_pull_survives_pull_failure_between_cycles() {
+    let store = Store::open_in_memory().unwrap();
+    let acc_id = "019b3500-0000-7000-8000-000000003501".to_string();
+    let server_time = now_utc_rfc3339_ms();
+
+    let push_superseded = json!({
+        "protocol_version": 1,
+        "server_time": server_time,
+        "results": [
+            {"entity_type": "account", "entity_id": acc_id, "status": "superseded", "server_seq": 5, "reason_code": "server_newer", "message": null}
+        ]
+    })
+    .to_string();
+    let pull_fail = json!({
+        "error": {"code": "temporary_unavailable", "message": "try again"}
+    })
+    .to_string();
+    let pull_recover = json!({
+        "protocol_version": 1,
+        "server_time": server_time,
+        "since_seq": 4,
+        "next_seq": 5,
+        "has_more": false,
+        "changes": [
+            {"server_seq": 5, "entity_type": "account", "entity": account_json(&acc_id, "Server winner", 8888, "2026-12-19T12:00:00.000Z")}
+        ]
+    })
+    .to_string();
+
+    let (base_url, handle) = spawn_mock_server(vec![
+        (200, push_superseded),
+        (503, pull_fail),
+        (200, pull_recover),
+    ]);
+    store
+        .update_sync_config(
+            Some(&base_url),
+            Some("test-mobile-token"),
+            Some("pixel-9-test"),
+        )
+        .unwrap();
+    store.apply_pulled_changes(&[], 5).unwrap();
+
+    let stale_local = Account {
+        id: acc_id.clone(),
+        name: "Stale local".to_string(),
+        currency: "RUB".to_string(),
+        opening_balance_minor: 1000,
+        opening_balance_at: "2026-12-01T00:00:00.000Z".to_string(),
+        archived_at: None,
+        updated_at: "2026-12-19T10:00:00.000Z".to_string(),
+        deleted_at: None,
+    };
+    store.upsert_account(&stale_local).unwrap();
+
+    let client = SyncClient::new(test_config(&base_url)).unwrap();
+    // Cycle 1: Push succeeds (superseded at seq 5), Pull fails with 503.
+    assert!(client.sync_now(&store, false).is_err());
+    assert_eq!(store.outbox_count().unwrap(), 0);
+    assert_eq!(
+        store.get_sync_state().unwrap().repair_pull_from_seq,
+        Some(4),
+        "repair_pull_from_seq must remain persisted in SQLite after Pull failure"
+    );
+    assert_eq!(
+        store.get_account(&acc_id).unwrap().unwrap().name,
+        "Stale local"
+    );
+
+    // Cycle 2: outbox is empty, yet Pull resumes from persisted repair_pull_from_seq=4,
+    // converges the local row to "Server winner", and atomically clears repair_pull_from_seq.
+    let rep2 = client.sync_now(&store, false).unwrap();
+    let reqs = handle.join().unwrap();
+    assert_eq!(reqs.len(), 3);
+    assert!(reqs[0].starts_with("POST /api/v1/sync/push"));
+    assert!(reqs[1].starts_with("GET /api/v1/sync/pull?since_seq=4&limit=500"));
+    assert!(reqs[2].starts_with("GET /api/v1/sync/pull?since_seq=4&limit=500"));
+    assert_eq!(rep2.push.batches, 0);
+    assert_eq!(rep2.pull.applied, 1);
+    let acc = store.get_account(&acc_id).unwrap().unwrap();
+    assert_eq!(acc.name, "Server winner");
+    assert_eq!(acc.opening_balance_minor, 8888);
+    let st = store.get_sync_state().unwrap();
+    assert_eq!(st.repair_pull_from_seq, None);
+    assert_eq!(st.last_synced_seq, 5);
+}

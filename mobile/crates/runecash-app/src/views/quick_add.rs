@@ -873,7 +873,7 @@ pub fn date_time_modal(s: &AppState, p: &ThemePalette, t: &Copy) -> El {
                             primary_button(
                                 "date-apply",
                                 t.apply_btn,
-                                p.text_primary,
+                                p.accent_agent,
                                 p,
                                 |s: &mut AppState| s.date_modal_open = false,
                             )
