@@ -563,13 +563,6 @@ def _require_footer_only_below(
         if r in stacked_value_rows or _is_row_blank(ws, r, table_cols):
             continue
         all_cells = [ws.cell(row=r, column=c).value for c in range(1, max_col + 1)]
-        has_summary_label = any(
-            isinstance(v, str)
-            and (_find_summary_key(v) is not None or _parse_inline_kv(v) is not None)
-            for v in all_cells
-        )
-        if has_summary_label:
-            continue
         first_non_empty = next(
             (v for v in all_cells if v is not None and (not isinstance(v, str) or v.strip())),
             None,
@@ -582,7 +575,32 @@ def _require_footer_only_below(
         )
         if is_named_footer:
             continue
-        if _looks_like_date_value(date_val) or _row_has_transaction_data(ws, r, col_map):
+        if _looks_like_date_value(date_val):
+            raise MigrationError(
+                "Transaction data found below the blank separator row beneath the table; "
+                "interior blank rows are not supported and trailing history would be lost",
+                code="invalid_sheet_structure",
+                file_path=file_path,
+                sheet=sheet_name,
+                row=r,
+            )
+
+        summary_label_col = next(
+            (
+                c
+                for c, v in enumerate(all_cells, start=1)
+                if isinstance(v, str)
+                and (_find_summary_key(v) is not None or _parse_inline_kv(v) is not None)
+            ),
+            None,
+        )
+        has_summary_label = summary_label_col is not None
+        summary_in_service_col = (
+            summary_label_col is not None and date_col is not None and summary_label_col <= date_col
+        )
+        if has_summary_label and summary_in_service_col:
+            continue
+        if _row_has_transaction_data(ws, r, col_map):
             raise MigrationError(
                 "Transaction data found below the blank separator row beneath the table; "
                 "interior blank rows are not supported and trailing history would be lost",

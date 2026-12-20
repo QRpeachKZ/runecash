@@ -2458,6 +2458,87 @@ def test_negative_partial_boundary_overlap_with_edited_categories_rejected(tmp_p
     assert balances_ok[snap_ok["accounts"][0]["id"]] == 9500
 
 
+def test_negative_summary_like_notes_below_blank_separator_rejected(tmp_path: Path) -> None:
+    """Transactions below the blank separator must not be hidden by summary-looking notes."""
+    cat_map = tmp_path / "map.json"
+    cat_map.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "mappings": [
+                    {
+                        "source_parent": "Food",
+                        "source_category": "Lunch",
+                        "parent": "Food",
+                        "child": "Lunch",
+                        "kind": "expense",
+                    },
+                    {
+                        "source_parent": "",
+                        "source_category": "Refund",
+                        "parent": "Refund",
+                        "child": None,
+                        "kind": "income",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    xlsx = tmp_path / "summary_like_notes.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Wallet USD"
+    ws.append(["Account", "Wallet USD", "Currency", "USD"])
+    ws.append(["Period", "2/10/2026 - 2/10/2026"])
+    ws.append(["Opening balance", "100.00"])
+    ws.append(["Closing balance", "100.00"])
+    ws.append([])
+    ws.append(
+        [
+            "Date",
+            "Time",
+            "Type",
+            "Parent Category",
+            "Category",
+            "Amount",
+            "Balance",
+            "Note",
+            "Tags",
+            "Transfer Account",
+        ]
+    )
+    ws.append([])
+    ws.append(
+        ["2/10/2026", "14:00", "Income", "", "Refund", "10.00", "100.00", "Currency: USD", "", ""]
+    )
+    ws.append(
+        [
+            "2/10/2026",
+            "14:00",
+            "Expense",
+            "Food",
+            "Lunch",
+            "10.00",
+            "90.00",
+            "Account: Wallet USD",
+            "",
+            "",
+        ]
+    )
+    ws.append(["Exported from MISA Money Keeper v10.4"])
+    wb.save(xlsx)
+
+    out = tmp_path / "summary_like_notes.json"
+    res = _run_cli(
+        "convert", str(xlsx), "--map", str(cat_map), "--tz", "UTC", "--out", str(out)
+    )
+    assert res.returncode != 0
+    assert "invalid_sheet_structure" in res.stderr
+    assert not out.exists()
+
+
 def test_negative_vnd_single_dot_thousands_and_path_tz_and_leading_col_footer(
     tmp_path: Path,
 ) -> None:
@@ -2527,6 +2608,8 @@ def test_negative_vnd_single_dot_thousands_and_path_tz_and_leading_col_footer(
     ws2.append(["No.", "Date", "Time", "Type", "Parent Category", "Category", "Amount", "Balance"])
     ws2.append([1, "1/10/2026", "12:00", "Expense", "Food", "Pho", "10.00", "90.00"])
     ws2.append([])
+    ws2.append(["Opening balance", "100.00", "Total income", "0.00"])
+    ws2.append(["Total expense", "10.00", "Closing balance", "90.00"])
     ws2.append(["Total", "", "", "", "", "", "10.00", ""])
     ws2.append(["Closing balance: 90.00"])
     wb2.save(leading)
