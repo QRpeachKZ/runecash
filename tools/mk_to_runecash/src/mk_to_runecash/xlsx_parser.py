@@ -669,17 +669,16 @@ def _require_footer_only_below(
         )
         if is_named_footer:
             has_tx_identity = has_tx_type or (
-                "type" not in col_map
-                and date_is_tx
-                and has_money
-                and _row_has_category_or_time(ws, r, col_map)
+                date_is_tx and has_money and _row_has_category_or_time(ws, r, col_map)
             )
             if not (date_is_tx and has_tx_identity):
                 continue
 
-        # 2. A row carrying both a standalone transaction date and a numeric amount (or valid
-        # transaction Type) is a trailing transaction, even if Category/Note match summary labels.
-        if date_is_tx and (has_money or has_tx_type):
+        # 2. A row satisfying the table's required transaction signature (Date + valid Type, or
+        # Date + numeric money when Type is not required) is a trailing transaction, even if
+        # Category/Note text matches summary labels.
+        requires_type = "amount" in col_map and "type" in col_map
+        if date_is_tx and (has_tx_type or (has_money and not requires_type)):
             raise MigrationError(
                 "Transaction data found below the blank separator row beneath the table; "
                 "interior blank rows are not supported and trailing history would be lost",

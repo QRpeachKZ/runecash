@@ -2764,3 +2764,58 @@ def test_e2e_footer_summary_currency_dated_total_and_disguised_tx_rejected(tmp_p
     assert res3.returncode != 0
     assert "invalid_sheet_structure" in res3.stderr
     assert not out3.exists()
+
+    # Case 4 (negative): Separate Income/Expense sheet with empty Type column and offsetting
+    # dated rows whose first cell starts with "Total" ("Total Rewards") must fail loudly.
+    total_cat = tmp_path / "total_rewards_split_cols.xlsx"
+    wb4 = openpyxl.Workbook()
+    ws4 = wb4.active
+    ws4.title = "Wallet USD"
+    ws4.append(["Account", "Wallet USD", "Currency", "USD"])
+    ws4.append(["Opening balance", "100.00", "Closing balance", "90.00"])
+    ws4.append(["Category", "Date", "Time", "Type", "Income", "Expense"])
+    ws4.append(["Coffee", "1/10/2026", "09:00", "Expense", None, "10.00"])
+    ws4.append([])
+    ws4.append(["Total Rewards", "1/15/2026", "10:00", "", "5.00", None])
+    ws4.append(["Total Rewards", "1/15/2026", "10:00", "", None, "5.00"])
+    wb4.save(total_cat)
+
+    out4 = tmp_path / "total_rewards.json"
+    res4 = _run_cli(
+        "convert", str(total_cat), "--map", str(cat_map), "--tz", "UTC", "--out", str(out4)
+    )
+    assert res4.returncode != 0
+    assert "invalid_sheet_structure" in res4.stderr
+    assert not out4.exists()
+
+    # Case 5 (positive): Single-date Period + Ending balance footer row whose cells align with
+    # Date and Amount on an Amount+Type sheet (with empty Type) must parse as summary metadata.
+    single_date_footer = tmp_path / "single_date_period_summary.xlsx"
+    wb5 = openpyxl.Workbook()
+    ws5 = wb5.active
+    ws5.title = "Wallet USD"
+    ws5.append(["Account", "Wallet USD", "Currency", "USD"])
+    ws5.append(["Opening balance", "100.00"])
+    ws5.append(["No.", "Date", "Time", "Type", "Parent Category", "Category", "Amount", "Balance"])
+    ws5.append([1, "1/15/2026", "10:00", "Expense", "Food", "Coffee", "10.00", "90.00"])
+    ws5.append([])
+    ws5.append(["Period", "1/15/2026", "", "", "", "Ending balance", "90.00", ""])
+    wb5.save(single_date_footer)
+
+    out5 = tmp_path / "single_date_footer.json"
+    res5 = _run_cli(
+        "convert",
+        str(single_date_footer),
+        "--map",
+        str(cat_map),
+        "--tz",
+        "UTC",
+        "--out",
+        str(out5),
+    )
+    assert res5.returncode == 0, res5.stderr
+    snap5 = json.loads(out5.read_text(encoding="utf-8"))
+    acc5 = snap5["accounts"][0]
+    assert acc5["opening_balance_at"] == "2026-01-15T00:00:00.000Z"
+    balances5 = validate_snapshot_v1(snap5, require_migration_rules=True)
+    assert balances5[acc5["id"]] == 9000
