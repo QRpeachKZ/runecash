@@ -218,7 +218,7 @@ def _validate_snapshot_strict(
                     f"categories[{idx}] ({cat['id']}) references missing parent_id '{pid}'",
                     details={"array": "categories", "index": idx, "entity_id": cat["id"]},
                 )
-            if parent["parent_id"] is not None:
+            if effective["deleted_at"] is None and parent["parent_id"] is not None:
                 raise ApiError(
                     "category_depth_exceeded",
                     f"categories[{idx}] ({cat['id']}) exceeds max category depth 2",
@@ -236,7 +236,8 @@ def _validate_snapshot_strict(
                         f"categories[{idx}] ({cat['id']}) has active children and cannot become Level 2",
                         details={"array": "categories", "index": idx, "entity_id": cat["id"]},
                     )
-            check_category_kind_compatible(parent["kind"], effective["kind"])
+            if effective["deleted_at"] is None:
+                check_category_kind_compatible(parent["kind"], effective["kind"])
 
     # Check transaction foreign keys and transfer pair integrity
     is_migration_snapshot = payload.get("source") == "mk_to_runecash"
@@ -293,8 +294,27 @@ def import_snapshot(conn: Connection[Any], payload: Any) -> dict[str, int]:
 
         accounts, categories, transactions = _validate_snapshot_strict(conn, payload)
 
-        root_cats = [c for c in categories if c["parent_id"] is None]
-        child_cats = [c for c in categories if c["parent_id"] is not None]
+        # Topologically order categories so parents always precede children, including
+        # soft-deleted tombstones referencing a former root that later moved to Level 2.
+        cat_by_id = {c["id"]: c for c in categories}
+        ordered_cats: list[dict[str, Any]] = []
+        placed_cats: set[str] = set()
+        remaining_cats = list(categories)
+        while remaining_cats:
+            next_rem: list[dict[str, Any]] = []
+            progressed = False
+            for cat in remaining_cats:
+                pid = cat["parent_id"]
+                if pid is None or pid not in cat_by_id or pid in placed_cats:
+                    ordered_cats.append(cat)
+                    placed_cats.add(cat["id"])
+                    progressed = True
+                else:
+                    next_rem.append(cat)
+            if not progressed:
+                ordered_cats.extend(next_rem)
+                break
+            remaining_cats = next_rem
 
         counts = {"applied": 0, "noop": 0, "superseded": 0}
         meta = {"source": payload.get("source") or "snapshot_cli"}
@@ -313,7 +333,7 @@ def import_snapshot(conn: Connection[Any], payload: Any) -> dict[str, int]:
         # multi-category transitions (e.g., narrowing a parent's kind while moving its child
         # to another parent in the same snapshot) validate against the final tree state.
         conn.execute("SET CONSTRAINTS trg_categories_invariants DEFERRED")
-        for cat in [*root_cats, *child_cats]:
+        for cat in ordered_cats:
             res = apply_single_entity(
                 conn,
                 entity_type="category",
@@ -331,6 +351,7 @@ def import_snapshot(conn: Connection[Any], payload: Any) -> dict[str, int]:
                 raise translated from exc
             raise
 
+        conn.execute("SET CONSTRAINTS trg_transactions_transfer_invariants DEFERRED")
         for tx in transactions:
             res = apply_single_entity(
                 conn,
@@ -338,7 +359,15 @@ def import_snapshot(conn: Connection[Any], payload: Any) -> dict[str, int]:
                 raw_entity=tx,
                 actor="cli_import",
                 metadata_extra=meta,
+                defer_transfer_db_check=True,
             )
             counts[res["status"]] = counts.get(res["status"], 0) + 1
+        try:
+            conn.execute("SET CONSTRAINTS trg_transactions_transfer_invariants IMMEDIATE")
+        except PgError as exc:
+            translated = translate_pg_error(exc)
+            if translated is not None:
+                raise translated from exc
+            raise
 
         return counts

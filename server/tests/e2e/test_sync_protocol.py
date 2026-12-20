@@ -394,6 +394,7 @@ def test_pull_dependency_closure_after_account_and_category_rename(
                     assert c["entity"]["category_id"] in seen_categories
                 seen_transactions.add(c["entity"]["id"])
 
+        assert len(changes) <= 2, f"Pull page exceeded limit=2: {len(changes)}"
         assert page["next_seq"] > cursor or not changes
         cursor = page["next_seq"]
         if not page["has_more"]:
@@ -402,6 +403,106 @@ def test_pull_dependency_closure_after_account_and_category_rename(
     assert seen_accounts == {acc_id}
     assert seen_categories == {root_cat_id, child_cat_id}
     assert seen_transactions == set(tx_ids)
+
+    # Devin BUG_0004: verify strict len(changes) <= limit even when limit=1
+    buffered_by_type: dict[str, set[str]] = {"account": set(), "category": set(), "transaction": set()}
+    cursor = 0
+    pages = 0
+    while True:
+        pages += 1
+        assert pages <= 30, "Pull limit=1 pagination did not terminate"
+        resp = proxy_client.get(
+            "/api/v1/sync/pull",
+            headers=auth_headers("mobile_sync", device_id="fresh-phone-lim1"),
+            params={"since_seq": cursor, "limit": 1},
+        )
+        assert resp.status_code == 200
+        page = resp.json()
+        changes = page["changes"]
+        assert len(changes) <= 1, f"Pull page exceeded limit=1: {len(changes)}"
+        for c in changes:
+            buffered_by_type[c["entity_type"]].add(c["entity"]["id"])
+        assert page["next_seq"] > cursor or not changes
+        cursor = page["next_seq"]
+        if not page["has_more"]:
+            break
+
+    assert buffered_by_type["account"] == {acc_id}
+    assert buffered_by_type["category"] == {root_cat_id, child_cat_id}
+    assert buffered_by_type["transaction"] == set(tx_ids)
+
+
+def test_sync_push_malformed_non_hashable_entity_id_returns_per_item_rejected(
+    proxy_client: httpx.Client,
+) -> None:
+    """R2 Finding 4: non-string/unhashable entity.id in transfer group must not cause HTTP 500."""
+    tg_id = "019b3500-0000-7000-8000-000000005900"
+    valid_acc_id = "019b3500-0000-7000-8000-000000005901"
+    resp = proxy_client.post(
+        "/api/v1/sync/push",
+        headers=auth_headers("mobile_sync", device_id="dev-malformed"),
+        json={
+            "protocol_version": 1,
+            "items": [
+                {
+                    "entity_type": "transaction",
+                    "entity": {
+                        "id": ["not", "hashable"],
+                        "account_id": valid_acc_id,
+                        "category_id": None,
+                        "type": "transfer_out",
+                        "amount_minor": 1000,
+                        "occurred_at": "2026-12-19T10:00:00.000Z",
+                        "note": None,
+                        "tags": [],
+                        "transfer_group_id": tg_id,
+                        "status": "confirmed",
+                        "origin": "mobile",
+                        "updated_at": "2026-12-19T10:00:00.000Z",
+                        "deleted_at": None,
+                    },
+                },
+                {
+                    "entity_type": "transaction",
+                    "entity": {
+                        "id": {"bad": "dict"},
+                        "account_id": valid_acc_id,
+                        "category_id": None,
+                        "type": "transfer_in",
+                        "amount_minor": 1000,
+                        "occurred_at": "2026-12-19T10:00:00.000Z",
+                        "note": None,
+                        "tags": [],
+                        "transfer_group_id": tg_id,
+                        "status": "confirmed",
+                        "origin": "mobile",
+                        "updated_at": "2026-12-19T10:00:00.000Z",
+                        "deleted_at": None,
+                    },
+                },
+                {
+                    "entity_type": "account",
+                    "entity": {
+                        "id": valid_acc_id,
+                        "name": "Sibling Valid Acc",
+                        "currency": "RUB",
+                        "opening_balance_minor": 0,
+                        "opening_balance_at": "2026-12-01T00:00:00.000Z",
+                        "archived_at": None,
+                        "updated_at": "2026-12-19T10:00:00.000Z",
+                        "deleted_at": None,
+                    },
+                },
+            ],
+        },
+    )
+    assert resp.status_code == 200
+    results = resp.json()["results"]
+    assert results[0]["status"] == "rejected"
+    assert results[0]["reason_code"] == "invalid_uuidv7"
+    assert results[1]["status"] == "rejected"
+    assert results[1]["reason_code"] == "invalid_uuidv7"
+    assert results[2]["status"] == "applied"
 
 
 def test_concurrent_write_serialization_prevents_stale_lww_overwrite(
@@ -535,6 +636,14 @@ def test_concurrent_write_serialization_prevents_stale_lww_overwrite(
         # Let /sync/push enter PostgreSQL and block on pg_advisory_xact_lock
         time.sleep(0.3)
         assert t.is_alive(), "Expected /sync/push to block while advisory write lock is held"
+
+        # BUG_0003: While /sync/push waits on the advisory write lock in a worker thread,
+        # the FastAPI event loop must stay responsive for reads and healthchecks.
+        h_resp = proxy_client.get("/api/v1/health", timeout=2.0)
+        assert h_resp.status_code == 200
+        a_resp = api_client.get("/api/v1/accounts", headers=auth_headers("analyst_ro"), timeout=2.0)
+        assert a_resp.status_code == 200
+        assert t.is_alive(), "Expected /sync/push to remain blocked until bg_writer commits"
 
         bg_writer.stdin.write("COMMIT;\n\\q\n")
         bg_writer.stdin.flush()

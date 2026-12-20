@@ -269,3 +269,164 @@ def test_snapshot_import_category_reparent_and_parent_kind_narrowing(
     }
     assert cats[root_a]["kind"] == "expense"
     assert cats[child_c]["parent_id"] == root_b
+
+def test_snapshot_roundtrip_with_soft_deleted_category_tombstones_and_parent_changes(
+    api_client: httpx.Client,
+    proxy_client: httpx.Client,
+) -> None:
+    """R2 Finding 2: soft-deleted children must not break full snapshot restore after parent edits."""
+    root_a = "019b3500-0000-7000-8000-000000006201"
+    root_b = "019b3500-0000-7000-8000-000000006202"
+    child_c = "019b3500-0000-7000-8000-000000006203"
+
+    # 1. Create root A (both), root B (both), and income child C under A
+    for payload in (
+        {"id": root_a, "parent_id": None, "name": "Root A", "kind": "both"},
+        {"id": root_b, "parent_id": None, "name": "Root B", "kind": "both"},
+        {"id": child_c, "parent_id": root_a, "name": "Deleted Income Child", "kind": "income"},
+    ):
+        r = api_client.post("/api/v1/categories", headers=auth_headers("hermes_rw"), json=payload)
+        assert r.status_code == 201
+
+    # 2. Soft-delete child C, then narrow A's kind to "expense" AND move A under B (Level 2)
+    assert (
+        api_client.delete(
+            f"/api/v1/categories/{child_c}", headers=auth_headers("hermes_rw")
+        ).status_code
+        == 200
+    )
+    assert (
+        api_client.patch(
+            f"/api/v1/categories/{root_a}",
+            headers=auth_headers("hermes_rw"),
+            json={"kind": "expense", "parent_id": root_b},
+        ).status_code
+        == 200
+    )
+
+    # 3. Export full snapshot (including tombstones), wipe DB, and restore cleanly
+    full_snap = _cli_export()
+    reset_db()
+    reimp = _cli_import(full_snap)
+    assert reimp.returncode == 0, reimp.stderr
+
+    cats = {
+        c["id"]: c
+        for c in api_client.get("/api/v1/categories", headers=auth_headers("analyst_ro")).json()[
+            "categories"
+        ]
+    }
+    assert set(cats.keys()) == {root_a, root_b}
+    assert cats[root_a]["parent_id"] == root_b
+    assert cats[root_a]["kind"] == "expense"
+
+    # 4. Attempting to un-delete tombstone C under Level-2 A MUST still be rejected
+    undelete = proxy_client.post(
+        "/api/v1/sync/push",
+        headers=auth_headers("mobile_sync", device_id="dev-tombstone"),
+        json={
+            "protocol_version": 1,
+            "items": [
+                {
+                    "entity_type": "category",
+                    "entity": {
+                        "id": child_c,
+                        "parent_id": root_a,
+                        "name": "Deleted Income Child",
+                        "kind": "income",
+                        "color": None,
+                        "icon": None,
+                        "updated_at": "2099-01-01T00:00:00.000Z",
+                        "deleted_at": None,
+                    },
+                }
+            ],
+        },
+    )
+    assert undelete.status_code == 200
+    res = undelete.json()["results"][0]
+    assert res["status"] == "rejected"
+    assert res["reason_code"] == "category_depth_exceeded"
+
+
+def test_alembic_upgrade_from_0001_initial_preserves_data_and_supports_transfer_swap(
+    api_client: httpx.Client,
+    proxy_client: httpx.Client,
+) -> None:
+    """Devin BUG_0001 & R2 Finding 3: upgrading from 0001_initial preserves data and transfer swap."""
+    acc_a = "019b3500-0000-7000-8000-000000006301"
+    acc_b = "019b3500-0000-7000-8000-000000006302"
+    tg_id = "019b3500-0000-7000-8000-000000006300"
+
+    for aid, name, cur in ((acc_a, "Mig A", "RUB"), (acc_b, "Mig B", "USD")):
+        assert (
+            api_client.post(
+                "/api/v1/accounts",
+                headers=auth_headers("hermes_rw"),
+                json={"id": aid, "name": name, "currency": cur},
+            ).status_code
+            == 201
+        )
+    tr = api_client.post(
+        "/api/v1/transfers",
+        headers=auth_headers("hermes_rw"),
+        json={
+            "idempotency_key": tg_id,
+            "from_account_id": acc_a,
+            "to_account_id": acc_b,
+            "from_amount_minor": 9500,
+            "to_amount_minor": 100,
+            "occurred_at": "2026-12-19T10:00:00.000Z",
+            "note": "Initial A->B",
+        },
+    )
+    assert tr.status_code == 201
+
+    # Simulate an existing DB at 0001_initial upgrading to head (0002_deferrable_triggers)
+    down = subprocess.run(
+        compose_cmd(
+            "exec",
+            "-T",
+            "runecash-api",
+            "alembic",
+            "-c",
+            "alembic.ini",
+            "downgrade",
+            "0001_initial",
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert down.returncode == 0, down.stderr
+
+    up = subprocess.run(
+        compose_cmd(
+            "exec",
+            "-T",
+            "runecash-api",
+            "alembic",
+            "-c",
+            "alembic.ini",
+            "upgrade",
+            "head",
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert up.returncode == 0, up.stderr
+
+    health = proxy_client.get("/api/v1/health")
+    assert health.status_code == 200
+    assert health.json()["schema_version"] == "0002_deferrable_triggers"
+
+    # Verify data survived and CLI snapshot import supports swapping transfer direction A->B to B->A
+    exported = _cli_export()
+    assert len(exported["accounts"]) == 2
+    swapped = json.loads(json.dumps(exported))
+    for tx in swapped["transactions"]:
+        tx["account_id"] = acc_b if tx["account_id"] == acc_a else acc_a
+        tx["updated_at"] = "2099-01-01T00:00:00.000Z"
+    p_swap = _cli_import(swapped)
+    assert p_swap.returncode == 0, p_swap.stderr

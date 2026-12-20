@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request, Response
+from starlette.concurrency import run_in_threadpool
 
 from runecash_api.audit import write_audit_log
 from runecash_api.auth import require_agent_read, require_agent_write
@@ -206,74 +207,77 @@ async def create_transaction(
     }
     canonical = validate_transaction_payload(candidate)
 
-    with get_conn() as conn, conn.transaction():
-        acquire_write_lock(conn)
-        existing_row = conn.execute(
-            "SELECT * FROM transactions WHERE id = %s", (tx_id,)
-        ).fetchone()
-        if existing_row is not None:
-            existing = serialize_transaction_row(existing_row)
-            compare_fields = (
-                "account_id",
-                "category_id",
-                "type",
-                "amount_minor",
-                "occurred_at",
-                "note",
-                "tags",
-                "transfer_group_id",
-                "status",
-                "origin",
-                "deleted_at",
-            )
-            if all(existing[k] == canonical[k] for k in compare_fields):
-                response.status_code = 200
-                return {"transaction": existing, "idempotent_replay": True}
-            raise ApiError(
-                "idempotency_conflict",
-                f"Transaction idempotency key '{tx_id}' already exists with a different payload",
-                status_code=409,
-                details={"idempotency_key": tx_id},
-            )
+    def _create() -> tuple[int, dict[str, Any]]:
+        with get_conn() as conn, conn.transaction():
+            acquire_write_lock(conn)
+            existing_row = conn.execute(
+                "SELECT * FROM transactions WHERE id = %s", (tx_id,)
+            ).fetchone()
+            if existing_row is not None:
+                existing = serialize_transaction_row(existing_row)
+                compare_fields = (
+                    "account_id",
+                    "category_id",
+                    "type",
+                    "amount_minor",
+                    "occurred_at",
+                    "note",
+                    "tags",
+                    "transfer_group_id",
+                    "status",
+                    "origin",
+                    "deleted_at",
+                )
+                if all(existing[k] == canonical[k] for k in compare_fields):
+                    return 200, {"transaction": existing, "idempotent_replay": True}
+                raise ApiError(
+                    "idempotency_conflict",
+                    f"Transaction idempotency key '{tx_id}' already exists with a different payload",
+                    status_code=409,
+                    details={"idempotency_key": tx_id},
+                )
 
-        _validate_transaction_db_invariants(conn, canonical)
-        seq = next_server_seq(conn)
-        conn.execute(
-            """
-            INSERT INTO transactions (
-                id, account_id, category_id, type, amount_minor, occurred_at,
-                note, tags, transfer_group_id, status, origin, updated_at, deleted_at, server_seq
+            _validate_transaction_db_invariants(conn, canonical)
+            seq = next_server_seq(conn)
+            conn.execute(
+                """
+                INSERT INTO transactions (
+                    id, account_id, category_id, type, amount_minor, occurred_at,
+                    note, tags, transfer_group_id, status, origin, updated_at, deleted_at, server_seq
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    canonical["id"],
+                    canonical["account_id"],
+                    canonical["category_id"],
+                    canonical["type"],
+                    canonical["amount_minor"],
+                    canonical["occurred_at"],
+                    canonical["note"],
+                    canonical["tags"],
+                    canonical["transfer_group_id"],
+                    canonical["status"],
+                    canonical["origin"],
+                    canonical["updated_at"],
+                    None,
+                    seq,
+                ),
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            """,
-            (
-                canonical["id"],
-                canonical["account_id"],
-                canonical["category_id"],
-                canonical["type"],
-                canonical["amount_minor"],
-                canonical["occurred_at"],
-                canonical["note"],
-                canonical["tags"],
-                canonical["transfer_group_id"],
-                canonical["status"],
-                canonical["origin"],
-                canonical["updated_at"],
-                None,
-                seq,
-            ),
-        )
-        write_audit_log(
-            conn,
-            entity_type="transaction",
-            entity_id=canonical["id"],
-            action="create",
-            actor=auth.origin,
-            before=None,
-            after=canonical,
-        )
+            write_audit_log(
+                conn,
+                entity_type="transaction",
+                entity_id=canonical["id"],
+                action="create",
+                actor=auth.origin,
+                before=None,
+                after=canonical,
+            )
+            return 201, {"transaction": canonical, "idempotent_replay": False}
 
-    return {"transaction": canonical, "idempotent_replay": False}
+    status_code, payload = await run_in_threadpool(_create)
+    response.status_code = status_code
+    return payload
 
 
 @router.patch("/transactions/{tx_id}")
@@ -293,85 +297,87 @@ async def update_transaction(
 
     _check_origin_not_spoofed(body, auth.origin)
 
-    with get_conn() as conn, conn.transaction():
-        acquire_write_lock(conn)
-        row = conn.execute(
-            "SELECT * FROM transactions WHERE id = %s AND deleted_at IS NULL",
-            (tx_id,),
-        ).fetchone()
-        if row is None:
-            raise ApiError("not_found", f"Transaction '{tx_id}' not found", status_code=404)
+    def _update() -> dict[str, Any]:
+        with get_conn() as conn, conn.transaction():
+            acquire_write_lock(conn)
+            row = conn.execute(
+                "SELECT * FROM transactions WHERE id = %s AND deleted_at IS NULL",
+                (tx_id,),
+            ).fetchone()
+            if row is None:
+                raise ApiError("not_found", f"Transaction '{tx_id}' not found", status_code=404)
 
-        before = serialize_transaction_row(row)
-        if "origin" in body and body["origin"] != before["origin"]:
-            raise ApiError(
-                "origin_immutable",
-                "Transaction.origin is immutable and cannot be modified",
-                status_code=403,
-                details={"transaction_id": tx_id},
+            before = serialize_transaction_row(row)
+            if "origin" in body and body["origin"] != before["origin"]:
+                raise ApiError(
+                    "origin_immutable",
+                    "Transaction.origin is immutable and cannot be modified",
+                    status_code=403,
+                    details={"transaction_id": tx_id},
+                )
+
+            merged = dict(before)
+            for field in (
+                "account_id",
+                "category_id",
+                "type",
+                "amount_minor",
+                "occurred_at",
+                "note",
+                "tags",
+                "transfer_group_id",
+                "status",
+            ):
+                if field in body:
+                    merged[field] = body[field]
+            merged["updated_at"] = format_utc_ms(ensure_monotonic_updated_at(row["updated_at"]))
+            canonical = validate_transaction_payload(merged)
+            _validate_transaction_db_invariants(conn, canonical)
+
+            seq = next_server_seq(conn)
+            conn.execute(
+                """
+                UPDATE transactions
+                SET account_id = %s,
+                    category_id = %s,
+                    type = %s,
+                    amount_minor = %s,
+                    occurred_at = %s,
+                    note = %s,
+                    tags = %s,
+                    transfer_group_id = %s,
+                    status = %s,
+                    updated_at = %s,
+                    server_seq = %s
+                WHERE id = %s
+                """,
+                (
+                    canonical["account_id"],
+                    canonical["category_id"],
+                    canonical["type"],
+                    canonical["amount_minor"],
+                    canonical["occurred_at"],
+                    canonical["note"],
+                    canonical["tags"],
+                    canonical["transfer_group_id"],
+                    canonical["status"],
+                    canonical["updated_at"],
+                    seq,
+                    tx_id,
+                ),
             )
+            write_audit_log(
+                conn,
+                entity_type="transaction",
+                entity_id=tx_id,
+                action="update",
+                actor=auth.origin,
+                before=before,
+                after=canonical,
+            )
+            return {"transaction": canonical}
 
-        merged = dict(before)
-        for field in (
-            "account_id",
-            "category_id",
-            "type",
-            "amount_minor",
-            "occurred_at",
-            "note",
-            "tags",
-            "transfer_group_id",
-            "status",
-        ):
-            if field in body:
-                merged[field] = body[field]
-        merged["updated_at"] = format_utc_ms(ensure_monotonic_updated_at(row["updated_at"]))
-        canonical = validate_transaction_payload(merged)
-        _validate_transaction_db_invariants(conn, canonical)
-
-        seq = next_server_seq(conn)
-        conn.execute(
-            """
-            UPDATE transactions
-            SET account_id = %s,
-                category_id = %s,
-                type = %s,
-                amount_minor = %s,
-                occurred_at = %s,
-                note = %s,
-                tags = %s,
-                transfer_group_id = %s,
-                status = %s,
-                updated_at = %s,
-                server_seq = %s
-            WHERE id = %s
-            """,
-            (
-                canonical["account_id"],
-                canonical["category_id"],
-                canonical["type"],
-                canonical["amount_minor"],
-                canonical["occurred_at"],
-                canonical["note"],
-                canonical["tags"],
-                canonical["transfer_group_id"],
-                canonical["status"],
-                canonical["updated_at"],
-                seq,
-                tx_id,
-            ),
-        )
-        write_audit_log(
-            conn,
-            entity_type="transaction",
-            entity_id=tx_id,
-            action="update",
-            actor=auth.origin,
-            before=before,
-            after=canonical,
-        )
-
-    return {"transaction": canonical}
+    return await run_in_threadpool(_update)
 
 
 @router.delete("/transactions/{tx_id}")
@@ -467,139 +473,151 @@ async def create_transfer(
     if not isinstance(status, str) or status not in TX_STATUSES:
         raise ApiError("invalid_field", "Field 'status' must be 'confirmed' or 'draft'")
 
-    with get_conn() as conn, conn.transaction():
-        acquire_write_lock(conn)
-        existing_legs = conn.execute(
-            "SELECT * FROM transactions WHERE transfer_group_id = %s ORDER BY type ASC",
-            (transfer_group_id,),
-        ).fetchall()
-        if existing_legs:
-            outs = [serialize_transaction_row(r) for r in existing_legs if r["type"] == "transfer_out"]
-            ins = [serialize_transaction_row(r) for r in existing_legs if r["type"] == "transfer_in"]
-            if len(outs) == 1 and len(ins) == 1:
-                ex_out, ex_in = outs[0], ins[0]
-                matches = (
-                    ex_out["account_id"] == from_account_id
-                    and ex_in["account_id"] == to_account_id
-                    and ex_out["amount_minor"] == from_amount_minor
-                    and ex_in["amount_minor"] == to_amount_minor
-                    and ex_out["occurred_at"] == occurred_at
-                    and ex_in["occurred_at"] == occurred_at
-                    and ex_out["note"] == note
-                    and ex_in["note"] == note
-                    and ex_out["tags"] == tags
-                    and ex_in["tags"] == tags
-                    and ex_out["status"] == status
-                    and ex_in["status"] == status
-                    and ex_out["origin"] == auth.origin
-                    and ex_in["origin"] == auth.origin
-                    and ex_out["deleted_at"] is None
-                    and ex_in["deleted_at"] is None
+    def _create_transfer() -> tuple[int, dict[str, Any]]:
+        with get_conn() as conn, conn.transaction():
+            acquire_write_lock(conn)
+            existing_legs = conn.execute(
+                "SELECT * FROM transactions WHERE transfer_group_id = %s ORDER BY type ASC",
+                (transfer_group_id,),
+            ).fetchall()
+            if existing_legs:
+                outs = [
+                    serialize_transaction_row(r)
+                    for r in existing_legs
+                    if r["type"] == "transfer_out"
+                ]
+                ins = [
+                    serialize_transaction_row(r)
+                    for r in existing_legs
+                    if r["type"] == "transfer_in"
+                ]
+                if len(outs) == 1 and len(ins) == 1:
+                    ex_out, ex_in = outs[0], ins[0]
+                    matches = (
+                        ex_out["account_id"] == from_account_id
+                        and ex_in["account_id"] == to_account_id
+                        and ex_out["amount_minor"] == from_amount_minor
+                        and ex_in["amount_minor"] == to_amount_minor
+                        and ex_out["occurred_at"] == occurred_at
+                        and ex_in["occurred_at"] == occurred_at
+                        and ex_out["note"] == note
+                        and ex_in["note"] == note
+                        and ex_out["tags"] == tags
+                        and ex_in["tags"] == tags
+                        and ex_out["status"] == status
+                        and ex_in["status"] == status
+                        and ex_out["origin"] == auth.origin
+                        and ex_in["origin"] == auth.origin
+                        and ex_out["deleted_at"] is None
+                        and ex_in["deleted_at"] is None
+                    )
+                    if matches:
+                        return 200, {
+                            "transfer_group_id": transfer_group_id,
+                            "transfer_out": ex_out,
+                            "transfer_in": ex_in,
+                            "idempotent_replay": True,
+                        }
+                raise ApiError(
+                    "idempotency_conflict",
+                    f"Transfer idempotency key '{transfer_group_id}' already exists with a different payload",
+                    status_code=409,
+                    details={"idempotency_key": transfer_group_id},
                 )
-                if matches:
-                    response.status_code = 200
-                    return {
-                        "transfer_group_id": transfer_group_id,
-                        "transfer_out": ex_out,
-                        "transfer_in": ex_in,
-                        "idempotent_replay": True,
-                    }
-            raise ApiError(
-                "idempotency_conflict",
-                f"Transfer idempotency key '{transfer_group_id}' already exists with a different payload",
-                status_code=409,
-                details={"idempotency_key": transfer_group_id},
-            )
 
-        acc_rows = conn.execute(
-            "SELECT id, currency FROM accounts WHERE id IN (%s, %s) AND deleted_at IS NULL",
-            (from_account_id, to_account_id),
-        ).fetchall()
-        found_ids = {str(r["id"]) for r in acc_rows}
-        if from_account_id not in found_ids or to_account_id not in found_ids:
-            raise ApiError(
-                "foreign_key_missing",
-                "Source or destination account does not exist",
-                status_code=400,
-            )
-
-        now_str = format_utc_ms(now_utc_ms())
-        out_tx = validate_transaction_payload(
-            {
-                "id": generate_uuidv7(),
-                "account_id": from_account_id,
-                "category_id": None,
-                "type": "transfer_out",
-                "amount_minor": from_amount_minor,
-                "occurred_at": occurred_at,
-                "note": note,
-                "tags": tags,
-                "transfer_group_id": transfer_group_id,
-                "status": status,
-                "origin": auth.origin,
-                "updated_at": now_str,
-                "deleted_at": None,
-            }
-        )
-        in_tx = validate_transaction_payload(
-            {
-                "id": generate_uuidv7(),
-                "account_id": to_account_id,
-                "category_id": None,
-                "type": "transfer_in",
-                "amount_minor": to_amount_minor,
-                "occurred_at": occurred_at,
-                "note": note,
-                "tags": tags,
-                "transfer_group_id": transfer_group_id,
-                "status": status,
-                "origin": auth.origin,
-                "updated_at": now_str,
-                "deleted_at": None,
-            }
-        )
-
-        for leg in (out_tx, in_tx):
-            seq = next_server_seq(conn)
-            conn.execute(
-                """
-                INSERT INTO transactions (
-                    id, account_id, category_id, type, amount_minor, occurred_at,
-                    note, tags, transfer_group_id, status, origin, updated_at, deleted_at, server_seq
+            acc_rows = conn.execute(
+                "SELECT id, currency FROM accounts WHERE id IN (%s, %s) AND deleted_at IS NULL",
+                (from_account_id, to_account_id),
+            ).fetchall()
+            found_ids = {str(r["id"]) for r in acc_rows}
+            if from_account_id not in found_ids or to_account_id not in found_ids:
+                raise ApiError(
+                    "foreign_key_missing",
+                    "Source or destination account does not exist",
+                    status_code=400,
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                """,
-                (
-                    leg["id"],
-                    leg["account_id"],
-                    None,
-                    leg["type"],
-                    leg["amount_minor"],
-                    leg["occurred_at"],
-                    leg["note"],
-                    leg["tags"],
-                    transfer_group_id,
-                    leg["status"],
-                    leg["origin"],
-                    leg["updated_at"],
-                    None,
-                    seq,
-                ),
+
+            now_str = format_utc_ms(now_utc_ms())
+            out_tx = validate_transaction_payload(
+                {
+                    "id": generate_uuidv7(),
+                    "account_id": from_account_id,
+                    "category_id": None,
+                    "type": "transfer_out",
+                    "amount_minor": from_amount_minor,
+                    "occurred_at": occurred_at,
+                    "note": note,
+                    "tags": tags,
+                    "transfer_group_id": transfer_group_id,
+                    "status": status,
+                    "origin": auth.origin,
+                    "updated_at": now_str,
+                    "deleted_at": None,
+                }
             )
-            write_audit_log(
-                conn,
-                entity_type="transaction",
-                entity_id=leg["id"],
-                action="create",
-                actor=auth.origin,
-                before=None,
-                after=leg,
-                metadata={"transfer_group_id": transfer_group_id},
+            in_tx = validate_transaction_payload(
+                {
+                    "id": generate_uuidv7(),
+                    "account_id": to_account_id,
+                    "category_id": None,
+                    "type": "transfer_in",
+                    "amount_minor": to_amount_minor,
+                    "occurred_at": occurred_at,
+                    "note": note,
+                    "tags": tags,
+                    "transfer_group_id": transfer_group_id,
+                    "status": status,
+                    "origin": auth.origin,
+                    "updated_at": now_str,
+                    "deleted_at": None,
+                }
             )
 
-    return {
-        "transfer_group_id": transfer_group_id,
-        "transfer_out": out_tx,
-        "transfer_in": in_tx,
-        "idempotent_replay": False,
-    }
+            for leg in (out_tx, in_tx):
+                seq = next_server_seq(conn)
+                conn.execute(
+                    """
+                    INSERT INTO transactions (
+                        id, account_id, category_id, type, amount_minor, occurred_at,
+                        note, tags, transfer_group_id, status, origin, updated_at, deleted_at, server_seq
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        leg["id"],
+                        leg["account_id"],
+                        None,
+                        leg["type"],
+                        leg["amount_minor"],
+                        leg["occurred_at"],
+                        leg["note"],
+                        leg["tags"],
+                        transfer_group_id,
+                        leg["status"],
+                        leg["origin"],
+                        leg["updated_at"],
+                        None,
+                        seq,
+                    ),
+                )
+                write_audit_log(
+                    conn,
+                    entity_type="transaction",
+                    entity_id=leg["id"],
+                    action="create",
+                    actor=auth.origin,
+                    before=None,
+                    after=leg,
+                    metadata={"transfer_group_id": transfer_group_id},
+                )
+
+            return 201, {
+                "transfer_group_id": transfer_group_id,
+                "transfer_out": out_tx,
+                "transfer_in": in_tx,
+                "idempotent_replay": False,
+            }
+
+    status_code, payload = await run_in_threadpool(_create_transfer)
+    response.status_code = status_code
+    return payload

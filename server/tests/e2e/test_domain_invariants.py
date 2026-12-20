@@ -467,3 +467,62 @@ def test_transfer_pair_invariants_sync_patch_and_db_trigger(
     )
     assert db_dup.returncode != 0
     assert "invalid_transfer" in db_dup.stderr
+    # 5. BUG_0002: Swapping transfer direction A -> B to B -> A in a single /sync/push
+    # batch and via CLI snapshot import succeeds cleanly under deferred constraint trigger.
+    in_id = tr.json()["transfer_in"]["id"]
+    swap_ts = "2099-01-01T00:00:00.000Z"
+    r_swap = proxy_client.post(
+        "/api/v1/sync/push",
+        headers=auth_headers("mobile_sync", device_id="dev-transfer"),
+        json={
+            "protocol_version": 1,
+            "items": [
+                {
+                    "entity_type": "transaction",
+                    "entity": {
+                        "id": out_id,
+                        "account_id": acc_b,
+                        "category_id": None,
+                        "type": "transfer_out",
+                        "amount_minor": 100,
+                        "occurred_at": "2026-12-19T10:05:00.000Z",
+                        "note": "Swapped B -> A",
+                        "tags": [],
+                        "transfer_group_id": g_valid,
+                        "status": "confirmed",
+                        "origin": "agent:hermes",
+                        "updated_at": swap_ts,
+                        "deleted_at": None,
+                    },
+                },
+                {
+                    "entity_type": "transaction",
+                    "entity": {
+                        "id": in_id,
+                        "account_id": acc_a,
+                        "category_id": None,
+                        "type": "transfer_in",
+                        "amount_minor": 9500,
+                        "occurred_at": "2026-12-19T10:05:00.000Z",
+                        "note": "Swapped B -> A",
+                        "tags": [],
+                        "transfer_group_id": g_valid,
+                        "status": "confirmed",
+                        "origin": "agent:hermes",
+                        "updated_at": swap_ts,
+                        "deleted_at": None,
+                    },
+                },
+            ],
+        },
+    )
+    assert r_swap.status_code == 200
+    assert [x["status"] for x in r_swap.json()["results"]] == ["applied", "applied"]
+    txs_after = {
+        t["id"]: t
+        for t in api_client.get("/api/v1/transactions", headers=auth_headers("analyst_ro")).json()[
+            "transactions"
+        ]
+    }
+    assert txs_after[out_id]["account_id"] == acc_b
+    assert txs_after[in_id]["account_id"] == acc_a

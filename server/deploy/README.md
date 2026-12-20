@@ -34,7 +34,7 @@ Send the instance's client bearer token on every Streamable HTTP request:
 ```text
 Authorization: Bearer <RUNECASH_MCP_HERMES_AUTH_TOKEN>
 ```
-When `RUNECASH_MCP_AUTH_TOKEN` is configured, Streamable HTTP fails closed with `401 Unauthorized` on missing or invalid tokens (the `/health` endpoint remains reachable on loopback for Docker healthchecks). Keep the port published strictly on `127.0.0.1`.
+`RUNECASH_MCP_AUTH_TOKEN` (set via `RUNECASH_MCP_HERMES_AUTH_TOKEN` in `.env`) is **required** for Streamable HTTP transport: the container fails fast on startup if it is unset or empty, and rejects missing or invalid tokens with `401 Unauthorized` (the `/health` endpoint remains reachable on loopback for Docker healthchecks). Keep the port published strictly on `127.0.0.1`.
 
 ### Stdio via `docker exec` (unaffected by `RUNECASH_MCP_AUTH_TOKEN`)
 ```bash

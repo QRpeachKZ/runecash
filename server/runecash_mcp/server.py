@@ -12,7 +12,7 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from runecash_mcp.client import RuneCashApiClient
-from runecash_mcp.config import McpConfig
+from runecash_mcp.config import McpConfig, McpConfigError
 
 
 class _McpBearerAuthMiddleware:
@@ -61,12 +61,14 @@ class _McpBearerAuthMiddleware:
 
 
 def build_streamable_http_app(config: McpConfig, client: RuneCashApiClient) -> ASGIApp:
-    """Build the Streamable HTTP ASGI app, guarded by bearer auth when configured."""
+    """Build the Streamable HTTP ASGI app, always failing closed without a bearer token."""
+    if not config.auth_token:
+        raise McpConfigError(
+            "RUNECASH_MCP_AUTH_TOKEN is required for streamable-http transport"
+        )
     mcp = build_mcp_server(config, client)
     app: ASGIApp = mcp.streamable_http_app()
-    if config.auth_token is not None:
-        return _McpBearerAuthMiddleware(app, config.auth_token)
-    return app
+    return _McpBearerAuthMiddleware(app, config.auth_token)
 
 
 def build_mcp_server(config: McpConfig, client: RuneCashApiClient) -> FastMCP:

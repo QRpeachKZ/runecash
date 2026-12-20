@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request, Response
+from starlette.concurrency import run_in_threadpool
 
 from runecash_api.audit import write_audit_log
 from runecash_api.auth import require_agent_read, require_agent_write
@@ -128,62 +129,65 @@ async def create_account(
     }
     canonical = validate_account_payload(candidate)
 
-    with get_conn() as conn, conn.transaction():
-        acquire_write_lock(conn)
-        existing = conn.execute(
-            "SELECT * FROM accounts WHERE id = %s", (canonical["id"],)
-        ).fetchone()
-        if existing is not None:
-            existing_dict = serialize_account_row(existing)
-            compare_fields = (
-                "name",
-                "currency",
-                "opening_balance_minor",
-                "opening_balance_at",
-                "archived_at",
-                "deleted_at",
-            )
-            if all(existing_dict[k] == canonical[k] for k in compare_fields):
-                response.status_code = 200
-                return {"account": existing_dict}
-            raise ApiError(
-                "idempotency_conflict",
-                f"Account '{canonical['id']}' already exists with different fields",
-                status_code=409,
-            )
+    def _create() -> tuple[int, dict[str, Any]]:
+        with get_conn() as conn, conn.transaction():
+            acquire_write_lock(conn)
+            existing = conn.execute(
+                "SELECT * FROM accounts WHERE id = %s", (canonical["id"],)
+            ).fetchone()
+            if existing is not None:
+                existing_dict = serialize_account_row(existing)
+                compare_fields = (
+                    "name",
+                    "currency",
+                    "opening_balance_minor",
+                    "opening_balance_at",
+                    "archived_at",
+                    "deleted_at",
+                )
+                if all(existing_dict[k] == canonical[k] for k in compare_fields):
+                    return 200, {"account": existing_dict}
+                raise ApiError(
+                    "idempotency_conflict",
+                    f"Account '{canonical['id']}' already exists with different fields",
+                    status_code=409,
+                )
 
-        seq = next_server_seq(conn)
-        conn.execute(
-            """
-            INSERT INTO accounts (
-                id, name, currency, opening_balance_minor, opening_balance_at,
-                archived_at, updated_at, deleted_at, server_seq
+            seq = next_server_seq(conn)
+            conn.execute(
+                """
+                INSERT INTO accounts (
+                    id, name, currency, opening_balance_minor, opening_balance_at,
+                    archived_at, updated_at, deleted_at, server_seq
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    canonical["id"],
+                    canonical["name"],
+                    canonical["currency"],
+                    canonical["opening_balance_minor"],
+                    canonical["opening_balance_at"],
+                    canonical["archived_at"],
+                    canonical["updated_at"],
+                    None,
+                    seq,
+                ),
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-            """,
-            (
-                canonical["id"],
-                canonical["name"],
-                canonical["currency"],
-                canonical["opening_balance_minor"],
-                canonical["opening_balance_at"],
-                canonical["archived_at"],
-                canonical["updated_at"],
-                None,
-                seq,
-            ),
-        )
-        write_audit_log(
-            conn,
-            entity_type="account",
-            entity_id=canonical["id"],
-            action="create",
-            actor=auth.origin,
-            before=None,
-            after=canonical,
-        )
+            write_audit_log(
+                conn,
+                entity_type="account",
+                entity_id=canonical["id"],
+                action="create",
+                actor=auth.origin,
+                before=None,
+                after=canonical,
+            )
+            return 201, {"account": canonical}
 
-    return {"account": canonical}
+    status_code, payload = await run_in_threadpool(_create)
+    response.status_code = status_code
+    return payload
 
 
 @router.patch("/accounts/{account_id}")
@@ -201,64 +205,66 @@ async def update_account(
     if not isinstance(body, dict):
         raise ApiError("invalid_field", "Request body must be a JSON object")
 
-    with get_conn() as conn, conn.transaction():
-        acquire_write_lock(conn)
-        row = conn.execute(
-            "SELECT * FROM accounts WHERE id = %s AND deleted_at IS NULL",
-            (account_id,),
-        ).fetchone()
-        if row is None:
-            raise ApiError("not_found", f"Account '{account_id}' not found", status_code=404)
+    def _update() -> dict[str, Any]:
+        with get_conn() as conn, conn.transaction():
+            acquire_write_lock(conn)
+            row = conn.execute(
+                "SELECT * FROM accounts WHERE id = %s AND deleted_at IS NULL",
+                (account_id,),
+            ).fetchone()
+            if row is None:
+                raise ApiError("not_found", f"Account '{account_id}' not found", status_code=404)
 
-        before = serialize_account_row(row)
-        merged = dict(before)
-        for field in (
-            "name",
-            "currency",
-            "opening_balance_minor",
-            "opening_balance_at",
-            "archived_at",
-        ):
-            if field in body:
-                merged[field] = body[field]
-        merged["updated_at"] = format_utc_ms(ensure_monotonic_updated_at(row["updated_at"]))
-        canonical = validate_account_payload(merged)
+            before = serialize_account_row(row)
+            merged = dict(before)
+            for field in (
+                "name",
+                "currency",
+                "opening_balance_minor",
+                "opening_balance_at",
+                "archived_at",
+            ):
+                if field in body:
+                    merged[field] = body[field]
+            merged["updated_at"] = format_utc_ms(ensure_monotonic_updated_at(row["updated_at"]))
+            canonical = validate_account_payload(merged)
 
-        seq = next_server_seq(conn)
-        conn.execute(
-            """
-            UPDATE accounts
-            SET name = %s,
-                currency = %s,
-                opening_balance_minor = %s,
-                opening_balance_at = %s,
-                archived_at = %s,
-                updated_at = %s,
-                server_seq = %s
-            WHERE id = %s
-            """,
-            (
-                canonical["name"],
-                canonical["currency"],
-                canonical["opening_balance_minor"],
-                canonical["opening_balance_at"],
-                canonical["archived_at"],
-                canonical["updated_at"],
-                seq,
-                account_id,
-            ),
-        )
-        write_audit_log(
-            conn,
-            entity_type="account",
-            entity_id=account_id,
-            action="update",
-            actor=auth.origin,
-            before=before,
-            after=canonical,
-        )
+            seq = next_server_seq(conn)
+            conn.execute(
+                """
+                UPDATE accounts
+                SET name = %s,
+                    currency = %s,
+                    opening_balance_minor = %s,
+                    opening_balance_at = %s,
+                    archived_at = %s,
+                    updated_at = %s,
+                    server_seq = %s
+                WHERE id = %s
+                """,
+                (
+                    canonical["name"],
+                    canonical["currency"],
+                    canonical["opening_balance_minor"],
+                    canonical["opening_balance_at"],
+                    canonical["archived_at"],
+                    canonical["updated_at"],
+                    seq,
+                    account_id,
+                ),
+            )
+            write_audit_log(
+                conn,
+                entity_type="account",
+                entity_id=account_id,
+                action="update",
+                actor=auth.origin,
+                before=before,
+                after=canonical,
+            )
+            return {"account": canonical}
 
-    return {"account": canonical}
+    return await run_in_threadpool(_update)
 
 
 @router.delete("/accounts/{account_id}")

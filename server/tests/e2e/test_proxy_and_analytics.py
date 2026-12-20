@@ -19,7 +19,7 @@ def test_reverse_proxy_allowlist_blocks_agent_routes(proxy_client: httpx.Client)
     body = health.json()
     assert body["status"] == "ok"
     assert body["protocol_version"] == 1
-    assert body["schema_version"] == "0001_initial"
+    assert body["schema_version"] == "0002_deferrable_triggers"
     assert body["server_time"].endswith("Z")
 
     # Sync routes allowed

@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request
+from starlette.concurrency import run_in_threadpool
 
 from runecash_api.auth import require_sync_auth
 from runecash_api.config import TokenRecord
@@ -65,8 +66,11 @@ async def sync_push(
             details={"max_items": MAX_SYNC_BATCH_ITEMS, "received": len(items)},
         )
 
-    with get_conn() as conn, conn.transaction():
-        results = apply_push_batch(conn, items=items, device_id=device_id)
+    def _run_push() -> list[dict[str, Any]]:
+        with get_conn() as conn, conn.transaction():
+            return apply_push_batch(conn, items=items, device_id=device_id)
+
+    results = await run_in_threadpool(_run_push)
 
     return {
         "protocol_version": 1,

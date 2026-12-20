@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request, Response
+from starlette.concurrency import run_in_threadpool
 
 from runecash_api.audit import write_audit_log
 from runecash_api.auth import require_agent_read, require_agent_write
@@ -80,55 +81,58 @@ async def create_category(
     }
     canonical = validate_category_payload(candidate)
 
-    with get_conn() as conn, conn.transaction():
-        acquire_write_lock(conn)
-        existing = conn.execute(
-            "SELECT * FROM categories WHERE id = %s", (canonical["id"],)
-        ).fetchone()
-        if existing is not None:
-            existing_dict = serialize_category_row(existing)
-            compare_fields = ("parent_id", "name", "kind", "color", "icon", "deleted_at")
-            if all(existing_dict[k] == canonical[k] for k in compare_fields):
-                response.status_code = 200
-                return {"category": existing_dict}
-            raise ApiError(
-                "idempotency_conflict",
-                f"Category '{canonical['id']}' already exists with different fields",
-                status_code=409,
-            )
+    def _create() -> tuple[int, dict[str, Any]]:
+        with get_conn() as conn, conn.transaction():
+            acquire_write_lock(conn)
+            existing = conn.execute(
+                "SELECT * FROM categories WHERE id = %s", (canonical["id"],)
+            ).fetchone()
+            if existing is not None:
+                existing_dict = serialize_category_row(existing)
+                compare_fields = ("parent_id", "name", "kind", "color", "icon", "deleted_at")
+                if all(existing_dict[k] == canonical[k] for k in compare_fields):
+                    return 200, {"category": existing_dict}
+                raise ApiError(
+                    "idempotency_conflict",
+                    f"Category '{canonical['id']}' already exists with different fields",
+                    status_code=409,
+                )
 
-        _validate_category_db_invariants(conn, canonical, None)
-        seq = next_server_seq(conn)
-        conn.execute(
-            """
-            INSERT INTO categories (
-                id, parent_id, name, kind, color, icon, updated_at, deleted_at, server_seq
+            _validate_category_db_invariants(conn, canonical, None)
+            seq = next_server_seq(conn)
+            conn.execute(
+                """
+                INSERT INTO categories (
+                    id, parent_id, name, kind, color, icon, updated_at, deleted_at, server_seq
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    canonical["id"],
+                    canonical["parent_id"],
+                    canonical["name"],
+                    canonical["kind"],
+                    canonical["color"],
+                    canonical["icon"],
+                    canonical["updated_at"],
+                    None,
+                    seq,
+                ),
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-            """,
-            (
-                canonical["id"],
-                canonical["parent_id"],
-                canonical["name"],
-                canonical["kind"],
-                canonical["color"],
-                canonical["icon"],
-                canonical["updated_at"],
-                None,
-                seq,
-            ),
-        )
-        write_audit_log(
-            conn,
-            entity_type="category",
-            entity_id=canonical["id"],
-            action="create",
-            actor=auth.origin,
-            before=None,
-            after=canonical,
-        )
+            write_audit_log(
+                conn,
+                entity_type="category",
+                entity_id=canonical["id"],
+                action="create",
+                actor=auth.origin,
+                before=None,
+                after=canonical,
+            )
+            return 201, {"category": canonical}
 
-    return {"category": canonical}
+    status_code, payload = await run_in_threadpool(_create)
+    response.status_code = status_code
+    return payload
 
 
 @router.patch("/categories/{category_id}")
@@ -146,59 +150,61 @@ async def update_category(
     if not isinstance(body, dict):
         raise ApiError("invalid_field", "Request body must be a JSON object")
 
-    with get_conn() as conn, conn.transaction():
-        acquire_write_lock(conn)
-        row = conn.execute(
-            "SELECT * FROM categories WHERE id = %s AND deleted_at IS NULL",
-            (category_id,),
-        ).fetchone()
-        if row is None:
-            raise ApiError("not_found", f"Category '{category_id}' not found", status_code=404)
+    def _update() -> dict[str, Any]:
+        with get_conn() as conn, conn.transaction():
+            acquire_write_lock(conn)
+            row = conn.execute(
+                "SELECT * FROM categories WHERE id = %s AND deleted_at IS NULL",
+                (category_id,),
+            ).fetchone()
+            if row is None:
+                raise ApiError("not_found", f"Category '{category_id}' not found", status_code=404)
 
-        before = serialize_category_row(row)
-        merged = dict(before)
-        for field in ("parent_id", "name", "kind", "color", "icon"):
-            if field in body:
-                merged[field] = body[field]
-        merged["updated_at"] = format_utc_ms(ensure_monotonic_updated_at(row["updated_at"]))
-        canonical = validate_category_payload(merged)
-        _validate_category_db_invariants(conn, canonical, before)
+            before = serialize_category_row(row)
+            merged = dict(before)
+            for field in ("parent_id", "name", "kind", "color", "icon"):
+                if field in body:
+                    merged[field] = body[field]
+            merged["updated_at"] = format_utc_ms(ensure_monotonic_updated_at(row["updated_at"]))
+            canonical = validate_category_payload(merged)
+            _validate_category_db_invariants(conn, canonical, before)
 
-        seq = next_server_seq(conn)
-        conn.execute(
-            """
-            UPDATE categories
-            SET parent_id = %s,
-                name = %s,
-                kind = %s,
-                color = %s,
-                icon = %s,
-                updated_at = %s,
-                server_seq = %s
-            WHERE id = %s
-            """,
-            (
-                canonical["parent_id"],
-                canonical["name"],
-                canonical["kind"],
-                canonical["color"],
-                canonical["icon"],
-                canonical["updated_at"],
-                seq,
-                category_id,
-            ),
-        )
-        write_audit_log(
-            conn,
-            entity_type="category",
-            entity_id=category_id,
-            action="update",
-            actor=auth.origin,
-            before=before,
-            after=canonical,
-        )
+            seq = next_server_seq(conn)
+            conn.execute(
+                """
+                UPDATE categories
+                SET parent_id = %s,
+                    name = %s,
+                    kind = %s,
+                    color = %s,
+                    icon = %s,
+                    updated_at = %s,
+                    server_seq = %s
+                WHERE id = %s
+                """,
+                (
+                    canonical["parent_id"],
+                    canonical["name"],
+                    canonical["kind"],
+                    canonical["color"],
+                    canonical["icon"],
+                    canonical["updated_at"],
+                    seq,
+                    category_id,
+                ),
+            )
+            write_audit_log(
+                conn,
+                entity_type="category",
+                entity_id=category_id,
+                action="update",
+                actor=auth.origin,
+                before=before,
+                after=canonical,
+            )
+            return {"category": canonical}
 
-    return {"category": canonical}
+    return await run_in_threadpool(_update)
 
 
 @router.delete("/categories/{category_id}")

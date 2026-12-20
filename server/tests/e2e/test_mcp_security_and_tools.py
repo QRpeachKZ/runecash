@@ -327,6 +327,9 @@ async def test_mcp_stdio_transport_handshake() -> None:
         "exec",
         "-T",
         "runecash-mcp-readonly",
+        "env",
+        "-u",
+        "RUNECASH_MCP_AUTH_TOKEN",
         "python",
         "-m",
         "runecash_mcp",
@@ -472,3 +475,72 @@ def test_mcp_streamable_http_bearer_auth_and_patch_origin_spoof(
     audits = fetch_audit_rows(tx_mobile)
     assert audits[-1]["action"] == "update"
     assert audits[-1]["actor"] == "agent:hermes"
+
+def test_mcp_streamable_http_requires_auth_token_while_stdio_does_not() -> None:
+    """R2 Finding 1: streamable-http fails closed without RUNECASH_MCP_AUTH_TOKEN; stdio succeeds."""
+    # Empty RUNECASH_MCP_AUTH_TOKEN with streamable-http -> non-zero exit
+    empty_http = subprocess.run(
+        compose_cmd(
+            "exec",
+            "-T",
+            "-e",
+            "RUNECASH_MCP_AUTH_TOKEN=",
+            "runecash-mcp-hermes",
+            "python",
+            "-m",
+            "runecash_mcp",
+            "--transport",
+            "streamable-http",
+            "--check-only",
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert empty_http.returncode != 0
+    assert "RUNECASH_MCP_AUTH_TOKEN" in empty_http.stderr
+
+    # Completely unset RUNECASH_MCP_AUTH_TOKEN with streamable-http -> non-zero exit
+    unset_http = subprocess.run(
+        compose_cmd(
+            "exec",
+            "-T",
+            "runecash-mcp-hermes",
+            "env",
+            "-u",
+            "RUNECASH_MCP_AUTH_TOKEN",
+            "python",
+            "-m",
+            "runecash_mcp",
+            "--transport",
+            "streamable-http",
+            "--check-only",
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert unset_http.returncode != 0
+    assert "RUNECASH_MCP_AUTH_TOKEN" in unset_http.stderr
+
+    # Unset RUNECASH_MCP_AUTH_TOKEN with stdio transport -> succeeds
+    unset_stdio = subprocess.run(
+        compose_cmd(
+            "exec",
+            "-T",
+            "runecash-mcp-hermes",
+            "env",
+            "-u",
+            "RUNECASH_MCP_AUTH_TOKEN",
+            "python",
+            "-m",
+            "runecash_mcp",
+            "--transport",
+            "stdio",
+            "--check-only",
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert unset_stdio.returncode == 0, unset_stdio.stderr

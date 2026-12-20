@@ -27,7 +27,7 @@ class McpConfig:
     auth_token: str | None = None
 
 
-def load_mcp_config() -> McpConfig:
+def load_mcp_config(*, require_auth_token: bool = False) -> McpConfig:
     origin = os.environ.get("RUNECASH_MCP_ORIGIN", "").strip()
     if not origin or not AGENT_ORIGIN_RE.match(origin):
         raise McpConfigError(
@@ -73,6 +73,11 @@ def load_mcp_config() -> McpConfig:
                 "RUNECASH_MCP_AUTH_TOKEN cannot be whitespace-only when set"
             )
         auth_token = stripped
+
+    if require_auth_token and not auth_token:
+        raise McpConfigError(
+            "RUNECASH_MCP_AUTH_TOKEN is required for streamable-http transport"
+        )
 
     return McpConfig(
         origin=origin,

@@ -31,7 +31,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        config = load_mcp_config()
+        config = load_mcp_config(require_auth_token=(args.transport == "streamable-http"))
         client = RuneCashApiClient(config)
         client.verify_startup_identity()
     except McpConfigError as exc:

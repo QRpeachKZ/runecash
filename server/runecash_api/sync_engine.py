@@ -86,7 +86,7 @@ def _validate_category_db_invariants(
                 "foreign_key_missing",
                 f"Parent category '{parent_id}' does not exist",
             )
-        if parent["parent_id"] is not None:
+        if entity["deleted_at"] is None and parent["parent_id"] is not None:
             raise ApiError(
                 "category_depth_exceeded",
                 "Category cannot reference a Level-2 category (max depth is 2)",
@@ -101,7 +101,8 @@ def _validate_category_db_invariants(
                     "category_has_active_children",
                     "Root category with active children cannot be moved to Level 2",
                 )
-        check_category_kind_compatible(str(parent["kind"]), entity["kind"])
+        if entity["deleted_at"] is None:
+            check_category_kind_compatible(str(parent["kind"]), entity["kind"])
     elif existing is not None and entity["kind"] != "both" and entity["kind"] != existing["kind"]:
         bad_child = conn.execute(
             "SELECT kind FROM categories "
@@ -115,7 +116,12 @@ def _validate_category_db_invariants(
             )
 
 
-def _validate_transaction_db_invariants(conn: Connection[Any], entity: dict[str, Any]) -> None:
+def _validate_transaction_db_invariants(
+    conn: Connection[Any],
+    entity: dict[str, Any],
+    *,
+    defer_transfer_db_check: bool = False,
+) -> None:
     acc = conn.execute(
         "SELECT 1 FROM accounts WHERE id = %s", (entity["account_id"],)
     ).fetchone()
@@ -133,7 +139,7 @@ def _validate_transaction_db_invariants(conn: Connection[Any], entity: dict[str,
                 "foreign_key_missing",
                 f"Referenced category '{entity['category_id']}' does not exist",
             )
-    if entity["transfer_group_id"] is not None:
+    if entity["transfer_group_id"] is not None and not defer_transfer_db_check:
         siblings = conn.execute(
             "SELECT id, account_id, type FROM transactions "
             "WHERE transfer_group_id = %s AND id <> %s",
@@ -325,6 +331,7 @@ def apply_single_entity(
     actor: str,
     metadata_extra: dict[str, Any] | None = None,
     defer_category_db_check: bool = False,
+    defer_transfer_db_check: bool = False,
 ) -> dict[str, Any]:
     """Validate and apply one entity using LWW semantics inside caller's transaction/savepoint."""
     raw_id = raw_entity.get("id") if isinstance(raw_entity, dict) else None
@@ -351,7 +358,9 @@ def apply_single_entity(
         if entity_type == "category" and not defer_category_db_check:
             _validate_category_db_invariants(conn, canonical, None)
         elif entity_type == "transaction":
-            _validate_transaction_db_invariants(conn, canonical)
+            _validate_transaction_db_invariants(
+                conn, canonical, defer_transfer_db_check=defer_transfer_db_check
+            )
 
         seq = _insert_entity(conn, entity_type, canonical)
         action = "delete" if canonical["deleted_at"] is not None else "create"
@@ -400,7 +409,9 @@ def apply_single_entity(
         if entity_type == "category" and not defer_category_db_check:
             _validate_category_db_invariants(conn, canonical, existing)
         elif entity_type == "transaction":
-            _validate_transaction_db_invariants(conn, canonical)
+            _validate_transaction_db_invariants(
+                conn, canonical, defer_transfer_db_check=defer_transfer_db_check
+            )
 
         seq = _update_entity(conn, entity_type, canonical)
         meta = {**meta_base, "winner": "client"}
@@ -485,6 +496,46 @@ def apply_push_batch(
     indexed = list(enumerate(items))
     indexed.sort(key=lambda pair: _topo_tier(pair[1]))
 
+    # Topologically order category items so parents precede children (including historical
+    # tombstones referencing a former root that moved to Level 2).
+    cat_entries = [
+        p for p in indexed if isinstance(p[1], dict) and p[1].get("entity_type") == "category"
+    ]
+    if len(cat_entries) > 1:
+        cat_ids: set[str] = set()
+        for _, it in cat_entries:
+            ent = it.get("entity")
+            if isinstance(ent, dict) and isinstance(ent.get("id"), str):
+                cat_ids.add(ent["id"])
+        ordered_cats: list[tuple[int, Any]] = []
+        placed_cats: set[str] = set()
+        remaining_cats = list(cat_entries)
+        while remaining_cats:
+            next_rem: list[tuple[int, Any]] = []
+            progressed = False
+            for pair in remaining_cats:
+                ent = pair[1].get("entity")
+                cid = ent.get("id") if isinstance(ent, dict) else None
+                pid = ent.get("parent_id") if isinstance(ent, dict) else None
+                if not isinstance(pid, str) or pid not in cat_ids or pid in placed_cats:
+                    ordered_cats.append(pair)
+                    if isinstance(cid, str):
+                        placed_cats.add(cid)
+                    progressed = True
+                else:
+                    next_rem.append(pair)
+            if not progressed:
+                ordered_cats.extend(next_rem)
+                break
+            remaining_cats = next_rem
+        cat_iter = iter(ordered_cats)
+        indexed = [
+            next(cat_iter)
+            if isinstance(p[1], dict) and p[1].get("entity_type") == "category"
+            else p
+            for p in indexed
+        ]
+
     results: list[dict[str, Any] | None] = [None] * len(items)
 
     # Pre-validate transfer groups contained within the same push batch so malformed pairs
@@ -497,9 +548,15 @@ def apply_push_batch(
         ent = item.get("entity")
         if not isinstance(ent, dict):
             continue
+        ent_id = ent.get("id")
         tg_id = ent.get("transfer_group_id")
         tx_type = ent.get("type")
-        if isinstance(tg_id, str) and tg_id and tx_type in ("transfer_out", "transfer_in"):
+        if (
+            isinstance(ent_id, str)
+            and isinstance(tg_id, str)
+            and tg_id
+            and tx_type in ("transfer_out", "transfer_in")
+        ):
             batch_transfer_groups.setdefault(tg_id, []).append((orig_idx, ent))
 
     for tg_id, legs in batch_transfer_groups.items():
@@ -507,8 +564,8 @@ def apply_push_batch(
             continue
         outs = [ent for _, ent in legs if ent.get("type") == "transfer_out"]
         ins = [ent for _, ent in legs if ent.get("type") == "transfer_in"]
-        dup_out = len({ent.get("id") for ent in outs}) > 1
-        dup_in = len({ent.get("id") for ent in ins}) > 1
+        dup_out = len({ent["id"] for ent in outs}) > 1
+        dup_in = len({ent["id"] for ent in ins}) > 1
         same_account = any(
             o.get("id") != i.get("id") and o.get("account_id") == i.get("account_id")
             for o in outs
@@ -530,9 +587,61 @@ def apply_push_batch(
                     "message": msg,
                 }
 
+    # Map each leg of a valid multi-leg transfer group to its full group so paired
+    # updates (such as swapping A -> B to B -> A) apply inside one savepoint with
+    # deferred transfer constraint validation.
+    valid_multi_leg_groups: dict[int, list[tuple[int, dict[str, Any]]]] = {}
+    for legs in batch_transfer_groups.values():
+        if len(legs) >= 2 and all(results[i] is None for i, _ in legs):
+            for idx_i, _ in legs:
+                valid_multi_leg_groups[idx_i] = legs
+
     for orig_idx, item in indexed:
         if results[orig_idx] is not None:
             continue
+
+        if orig_idx in valid_multi_leg_groups:
+            group_legs = valid_multi_leg_groups[orig_idx]
+            try:
+                with conn.transaction():
+                    conn.execute("SET CONSTRAINTS trg_transactions_transfer_invariants DEFERRED")
+                    group_outcomes: list[tuple[int, dict[str, Any]]] = []
+                    for leg_idx, leg_ent in group_legs:
+                        leg_res = apply_single_entity(
+                            conn,
+                            entity_type="transaction",
+                            raw_entity=leg_ent,
+                            actor=actor,
+                            metadata_extra={"device_id": device_id},
+                            defer_transfer_db_check=True,
+                        )
+                        group_outcomes.append((leg_idx, leg_res))
+                    conn.execute("SET CONSTRAINTS trg_transactions_transfer_invariants IMMEDIATE")
+                for leg_idx, leg_res in group_outcomes:
+                    results[leg_idx] = leg_res
+            except ApiError as err:
+                for leg_idx, leg_ent in group_legs:
+                    results[leg_idx] = {
+                        "entity_type": "transaction",
+                        "entity_id": str(leg_ent.get("id", "")),
+                        "status": "rejected",
+                        "server_seq": None,
+                        "reason_code": err.code,
+                        "message": err.message,
+                    }
+            except PgError as exc:
+                translated = translate_pg_error(exc)
+                for leg_idx, leg_ent in group_legs:
+                    results[leg_idx] = {
+                        "entity_type": "transaction",
+                        "entity_id": str(leg_ent.get("id", "")),
+                        "status": "rejected",
+                        "server_seq": None,
+                        "reason_code": translated.code if translated else "invalid_field",
+                        "message": translated.message if translated else str(exc),
+                    }
+            continue
+
         if not isinstance(item, dict):
             results[orig_idx] = {
                 "entity_type": "unknown",
@@ -723,7 +832,7 @@ def pull_changes(
         future_deps: list[dict[str, Any]] = []
         if has_more:
             future_deps = _collect_future_dependencies(conn, page_items, page_max_seq)
-            # Shrink contiguous prefix if needed so len(page_items) + len(future_deps) <= limit
+            # Shrink contiguous prefix so len(page_items) + len(future_deps) <= limit
             # while always keeping at least 1 primary item so the cursor advances.
             while len(page_items) > 1 and len(page_items) + len(future_deps) > limit:
                 overflow = len(page_items) + len(future_deps) - limit
@@ -731,6 +840,11 @@ def pull_changes(
                 page_items = page_items[:new_len]
                 page_max_seq = page_items[-1]["server_seq"]
                 future_deps = _collect_future_dependencies(conn, page_items, page_max_seq)
+            # Strictly honor len(changes) <= limit even for tiny limits (e.g. limit=1):
+            # if a single primary item plus its future deps exceeds limit, omit future_deps
+            # (clients buffer across has_more == true before final topological apply).
+            if len(page_items) + len(future_deps) > limit:
+                future_deps = []
 
         changes = sorted([*page_items, *future_deps], key=lambda c: c["server_seq"])
         next_seq = page_max_seq
