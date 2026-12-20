@@ -527,28 +527,65 @@ def _looks_like_tx_date(val: object) -> bool:
     return False
 
 
-def _is_pure_summary_row(row_values: list[object]) -> bool:
-    """True when every non-empty cell belongs to recognized summary labels/values.
+def _row_has_numeric_money_cell(ws: Any, row_num: int, col_map: dict[str, int]) -> bool:
+    """True when any money column (Amount/Income/Expense) holds a numeric-looking value."""
+    for key in ("amount", "income", "expense"):
+        col = col_map.get(key)
+        if col is None:
+            continue
+        val = ws.cell(row=row_num, column=col).value
+        if val is None or isinstance(val, bool):
+            continue
+        if isinstance(val, (int, float)):
+            return True
+        if isinstance(val, str) and any(ch.isdigit() for ch in val):
+            return True
+    return False
+
+
+def _row_has_valid_tx_type(ws: Any, row_num: int, col_map: dict[str, int]) -> bool:
+    """True when the Type column holds a recognized transaction type alias."""
+    col = col_map.get("type")
+    if col is None:
+        return False
+    val = ws.cell(row=row_num, column=col).value
+    if not isinstance(val, str) or not val.strip():
+        return False
+    return " ".join(val.strip().lower().split()) in _TX_TYPE_ALIASES
+
+
+def _row_has_category_or_time(ws: Any, row_num: int, col_map: dict[str, int]) -> bool:
+    """True when Time, Parent Category, or Category columns hold a non-empty value."""
+    for key in ("time", "parent_category", "category"):
+        col = col_map.get(key)
+        if col is None:
+            continue
+        val = ws.cell(row=row_num, column=col).value
+        if val is not None and (not isinstance(val, str) or val.strip()):
+            return True
+    return False
+
+
+def _summary_cell_columns(row_values: list[object]) -> set[int]:
+    """Return 1-based column indices consumed by recognized summary labels/values.
 
     Mirrors `_scan_summary_rows` (inline `Label: Value`, horizontal `Label | Value`,
-    and stacked header rows). Returns False if any non-empty cell sits outside a
-    summary pair (such as a transaction Date, Type, or Amount), so transaction rows
-    with summary-like notes can never masquerade as footers.
+    and stacked header labels).
     """
     n = len(row_values)
     idx = 0
-    matched_any = False
+    cols: set[int] = set()
     while idx < n:
         val = row_values[idx]
         if val is None or (isinstance(val, str) and not val.strip()):
             idx += 1
             continue
         if _parse_inline_kv(val) is not None:
-            matched_any = True
+            cols.add(idx + 1)
             idx += 1
             continue
         if isinstance(val, str) and _find_summary_key(val) is not None:
-            matched_any = True
+            cols.add(idx + 1)
             next_idx = idx + 1
             while next_idx < n:
                 cand = row_values[next_idx]
@@ -560,13 +597,14 @@ def _is_pure_summary_row(row_values: list[object]) -> bool:
                 ):
                     idx = next_idx
                 else:
+                    cols.add(next_idx + 1)
                     idx = next_idx + 1
                 break
             else:
                 idx = n
             continue
-        return False
-    return matched_any
+        idx += 1
+    return cols
 
 
 def _require_footer_only_below(
@@ -612,23 +650,65 @@ def _require_footer_only_below(
         if r in stacked_value_rows or _is_row_blank(ws, r, table_cols):
             continue
         all_cells = [ws.cell(row=r, column=c).value for c in range(1, max_col + 1)]
-        if _is_pure_summary_row(all_cells):
-            continue
         first_non_empty = next(
             (v for v in all_cells if v is not None and (not isinstance(v, str) or v.strip())),
             None,
         )
         date_val = ws.cell(row=r, column=date_col).value if date_col else None
+        date_is_tx = _looks_like_tx_date(date_val)
+        has_money = _row_has_numeric_money_cell(ws, r, col_map)
+        has_tx_type = _row_has_valid_tx_type(ws, r, col_map)
         has_tx_data = _row_has_transaction_data(ws, r, col_map)
-        # Explicit non-empty footer markers (e.g. "Total", "Exported from...") are valid footers
-        # unless the row is also a dated transaction row.
+
+        # 1. Explicit footer markers (e.g. "Total", "Exported from...", "Generated...").
+        # Accept a dated Total row (e.g. Total | 1/31/2026 | ... | 10.00) when it lacks
+        # transaction-identifying fields (valid Type, or Time/Category in typeless sheets).
         is_named_footer = any(
             isinstance(v, str) and bool(v.strip()) and _is_footer_marker(v)
             for v in (date_val, first_non_empty)
         )
-        if is_named_footer and not (_looks_like_tx_date(date_val) and has_tx_data):
-            continue
-        if _looks_like_tx_date(date_val) or has_tx_data:
+        if is_named_footer:
+            has_tx_identity = has_tx_type or (
+                "type" not in col_map
+                and date_is_tx
+                and has_money
+                and _row_has_category_or_time(ws, r, col_map)
+            )
+            if not (date_is_tx and has_tx_identity):
+                continue
+
+        # 2. A row carrying both a standalone transaction date and a numeric amount (or valid
+        # transaction Type) is a trailing transaction, even if Category/Note match summary labels.
+        if date_is_tx and (has_money or has_tx_type):
+            raise MigrationError(
+                "Transaction data found below the blank separator row beneath the table; "
+                "interior blank rows are not supported and trailing history would be lost",
+                code="invalid_sheet_structure",
+                file_path=file_path,
+                sheet=sheet_name,
+                row=r,
+            )
+
+        # 3. Genuine summary rows: every non-empty cell outside recognized summary pairs may
+        # only be a standalone uppercase ISO-4217 currency code (e.g. "USD").
+        summary_cols = _summary_cell_columns(all_cells)
+        if summary_cols:
+            has_foreign_cell = any(
+                c_idx not in summary_cols
+                and val is not None
+                and (not isinstance(val, str) or bool(val.strip()))
+                and not (
+                    isinstance(val, str)
+                    and CURRENCY_RE.match(val.strip())
+                    and val.strip().lower() not in _TX_TYPE_ALIASES
+                )
+                for c_idx, val in enumerate(all_cells, start=1)
+            )
+            if not has_foreign_cell:
+                continue
+
+        # 4. Any remaining row with a transaction date or populated transaction columns fails.
+        if date_is_tx or has_tx_data:
             raise MigrationError(
                 "Transaction data found below the blank separator row beneath the table; "
                 "interior blank rows are not supported and trailing history would be lost",

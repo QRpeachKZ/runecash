@@ -2665,3 +2665,102 @@ def test_e2e_footer_period_in_date_col_and_ending_balance_right_of_date(tmp_path
     assert acc["opening_balance_at"] == "2026-01-10T00:00:00.000Z"
     balances = validate_snapshot_v1(snap, require_migration_rules=True)
     assert balances[acc["id"]] == 9000
+
+
+def test_e2e_footer_summary_currency_dated_total_and_disguised_tx_rejected(tmp_path: Path) -> None:
+    """Reject dated txs disguised as summary pairs; accept summary+currency and dated Total."""
+    cat_map = tmp_path / "map.json"
+    cat_map.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "mappings": [
+                    {
+                        "source_parent": "Food",
+                        "source_category": "Coffee",
+                        "parent": "Food",
+                        "child": "Coffee",
+                        "kind": "expense",
+                    },
+                    {
+                        "source_parent": "",
+                        "source_category": "Period",
+                        "parent": "Misc",
+                        "child": None,
+                        "kind": "both",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Case 1 (negative): Category="Period", Date="1/15/2026", Note="Ending balance" + money
+    # below a blank row must fail with invalid_sheet_structure instead of dropping offsetting rows.
+    disguised = tmp_path / "disguised_summary_tx.xlsx"
+    wb1 = openpyxl.Workbook()
+    ws1 = wb1.active
+    ws1.title = "Wallet USD"
+    ws1.append(["Account", "Wallet USD", "Currency", "USD"])
+    ws1.append(["Opening balance", "100.00", "Closing balance", "90.00"])
+    ws1.append(["Category", "Date", "Note", "Income", "Expense"])
+    ws1.append(["Coffee", "1/10/2026", "Morning", None, "10.00"])
+    ws1.append([])
+    ws1.append(["Period", "1/15/2026", "Ending balance", "90.00", None])
+    ws1.append(["Period", "1/15/2026", "Ending balance", None, "90.00"])
+    wb1.save(disguised)
+
+    out1 = tmp_path / "disguised.json"
+    res1 = _run_cli(
+        "convert", str(disguised), "--map", str(cat_map), "--tz", "UTC", "--out", str(out1)
+    )
+    assert res1.returncode != 0
+    assert "invalid_sheet_structure" in res1.stderr
+    assert not out1.exists()
+
+    # Case 2 (positive): Summary row with standalone currency code "USD" AND dated Total row
+    # (empty Type) beneath the blank separator must both be accepted.
+    valid_footer = tmp_path / "summary_currency_and_dated_total.xlsx"
+    wb2 = openpyxl.Workbook()
+    ws2 = wb2.active
+    ws2.title = "Wallet USD"
+    ws2.append(["Account", "Wallet USD", "Currency", "USD"])
+    ws2.append(["Opening balance", "100.00"])
+    ws2.append(["No.", "Date", "Time", "Type", "Parent Category", "Category", "Amount", "Balance"])
+    ws2.append([1, "1/15/2026", "10:00", "Expense", "Food", "Coffee", "10.00", "90.00"])
+    ws2.append([])
+    ws2.append(["Period", "1/10/2026 - 1/31/2026", "Ending balance", "90.00", "USD"])
+    ws2.append(["Total", "1/31/2026", "", "", "", "", "10.00", ""])
+    wb2.save(valid_footer)
+
+    out2 = tmp_path / "valid_footer.json"
+    res2 = _run_cli(
+        "convert", str(valid_footer), "--map", str(cat_map), "--tz", "UTC", "--out", str(out2)
+    )
+    assert res2.returncode == 0, res2.stderr
+    snap2 = json.loads(out2.read_text(encoding="utf-8"))
+    acc2 = snap2["accounts"][0]
+    assert acc2["opening_balance_at"] == "2026-01-10T00:00:00.000Z"
+    balances2 = validate_snapshot_v1(snap2, require_migration_rules=True)
+    assert balances2[acc2["id"]] == 9000
+
+    # Case 3 (negative control): Dated transaction below separator in the same layout still fails.
+    trailing_tx = tmp_path / "trailing_tx_with_no_col.xlsx"
+    wb3 = openpyxl.Workbook()
+    ws3 = wb3.active
+    ws3.title = "Wallet USD"
+    ws3.append(["Account", "Wallet USD", "Currency", "USD"])
+    ws3.append(["Opening balance", "100.00", "Closing balance", "80.00"])
+    ws3.append(["No.", "Date", "Time", "Type", "Parent Category", "Category", "Amount", "Balance"])
+    ws3.append([1, "1/15/2026", "10:00", "Expense", "Food", "Coffee", "10.00", "90.00"])
+    ws3.append([])
+    ws3.append([2, "1/16/2026", "10:00", "Expense", "Food", "Coffee", "10.00", "80.00"])
+    wb3.save(trailing_tx)
+
+    out3 = tmp_path / "trailing_tx.json"
+    res3 = _run_cli(
+        "convert", str(trailing_tx), "--map", str(cat_map), "--tz", "UTC", "--out", str(out3)
+    )
+    assert res3.returncode != 0
+    assert "invalid_sheet_structure" in res3.stderr
+    assert not out3.exists()
