@@ -1426,6 +1426,12 @@ pub(crate) fn upsert_categories_coordinated_tx(
     for cat in &roots {
         match load_category_tx(tx, &cat.id)? {
             None => upsert_category_tx(tx, cat)?,
+            Some(existing) if existing.parent_id.is_some() => {
+                // A promoted child must become a root before restrictive-parent checks or
+                // new children are applied. Updating it to its final root state is safe here:
+                // max-depth rules mean it cannot already have active children.
+                upsert_category_tx(tx, cat)?;
+            }
             Some(existing) if existing.kind != CategoryKind::Both && existing.kind != cat.kind => {
                 tx.execute(
                     "UPDATE categories SET kind = 'both' WHERE id = ?1",

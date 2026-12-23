@@ -954,6 +954,103 @@ fn store_snapshot_import_applies_coordinated_category_kind_change() {
 }
 
 #[test]
+fn store_snapshot_import_promotes_child_to_root_with_kind_change() {
+    let store = Store::open_in_memory().unwrap();
+    let parent = test_category(
+        "019b3500-0000-7000-8000-000000003021",
+        None,
+        CategoryKind::Expense,
+        "2026-12-19T08:00:00.000Z",
+    );
+    let child = test_category(
+        "019b3500-0000-7000-8000-000000003022",
+        Some(parent.id.clone()),
+        CategoryKind::Expense,
+        "2026-12-19T08:01:00.000Z",
+    );
+    store.upsert_category(&parent).unwrap();
+    store.upsert_category(&child).unwrap();
+
+    let mut promoted = child.clone();
+    promoted.parent_id = None;
+    promoted.kind = CategoryKind::Income;
+    promoted.updated_at = "2026-12-19T09:00:00.000Z".to_string();
+    let snap = SnapshotV1 {
+        schema_version: SNAPSHOT_SCHEMA_VERSION,
+        exported_at: "2026-12-19T09:30:00.000Z".to_string(),
+        source: Some("runecash_mobile".to_string()),
+        accounts: Vec::new(),
+        categories: vec![promoted],
+        transactions: Vec::new(),
+    };
+
+    let stats = store.import_snapshot_v1(&snap).unwrap();
+    assert_eq!(stats.applied, 1);
+    let after = store.get_category(&child.id).unwrap().unwrap();
+    assert_eq!(after.parent_id, None);
+    assert_eq!(after.kind, CategoryKind::Income);
+}
+
+#[test]
+fn store_pull_promotes_child_to_root_before_attaching_new_child() {
+    let store = Store::open_in_memory().unwrap();
+    let parent = test_category(
+        "019b3500-0000-7000-8000-000000003031",
+        None,
+        CategoryKind::Expense,
+        "2026-12-19T08:00:00.000Z",
+    );
+    let child = test_category(
+        "019b3500-0000-7000-8000-000000003032",
+        Some(parent.id.clone()),
+        CategoryKind::Expense,
+        "2026-12-19T08:01:00.000Z",
+    );
+    store.upsert_category(&parent).unwrap();
+    store.upsert_category(&child).unwrap();
+
+    let mut promoted = child.clone();
+    promoted.parent_id = None;
+    promoted.updated_at = "2026-12-19T09:00:00.000Z".to_string();
+    let grandchild = test_category(
+        "019b3500-0000-7000-8000-000000003033",
+        Some(child.id.clone()),
+        CategoryKind::Expense,
+        "2026-12-19T09:01:00.000Z",
+    );
+
+    let stats = store
+        .apply_pulled_changes(
+            &[
+                SyncPullChange {
+                    server_seq: 1,
+                    payload: SyncEntityPayload::Category(promoted),
+                },
+                SyncPullChange {
+                    server_seq: 2,
+                    payload: SyncEntityPayload::Category(grandchild.clone()),
+                },
+            ],
+            2,
+        )
+        .unwrap();
+
+    assert_eq!(stats.applied, 2);
+    assert_eq!(
+        store.get_category(&child.id).unwrap().unwrap().parent_id,
+        None
+    );
+    assert_eq!(
+        store
+            .get_category(&grandchild.id)
+            .unwrap()
+            .unwrap()
+            .parent_id,
+        Some(child.id)
+    );
+}
+
+#[test]
 fn store_pull_applies_coordinated_category_kind_change() {
     let store = Store::open_in_memory().unwrap();
     let root = test_category(
