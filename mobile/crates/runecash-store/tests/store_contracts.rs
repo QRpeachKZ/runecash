@@ -203,6 +203,24 @@ fn test_account(id: &str, name: &str, currency: &str, opening: i64) -> Account {
     }
 }
 
+fn test_category(
+    id: &str,
+    parent_id: Option<String>,
+    kind: CategoryKind,
+    updated_at: &str,
+) -> Category {
+    Category {
+        id: id.to_string(),
+        parent_id,
+        name: format!("Category {id}"),
+        kind,
+        color: None,
+        icon: None,
+        updated_at: updated_at.to_string(),
+        deleted_at: None,
+    }
+}
+
 fn transfer_leg(
     id: &str,
     account_id: &str,
@@ -888,4 +906,120 @@ fn store_root_category_kind_change_and_delete_guard_active_children() {
         .soft_delete_category(&root.id, "2026-12-19T09:04:00.000Z".to_string())
         .unwrap();
     assert!(deleted_root.deleted_at.is_some());
+}
+
+#[test]
+fn store_snapshot_import_applies_coordinated_category_kind_change() {
+    let store = Store::open_in_memory().unwrap();
+    let root = test_category(
+        "019b3500-0000-7000-8000-000000003001",
+        None,
+        CategoryKind::Both,
+        "2026-12-19T08:00:00.000Z",
+    );
+    let child = test_category(
+        "019b3500-0000-7000-8000-000000003002",
+        Some(root.id.clone()),
+        CategoryKind::Income,
+        "2026-12-19T08:01:00.000Z",
+    );
+    store.upsert_category(&root).unwrap();
+    store.upsert_category(&child).unwrap();
+
+    let mut imported_root = root.clone();
+    imported_root.kind = CategoryKind::Expense;
+    imported_root.updated_at = "2026-12-19T09:00:00.000Z".to_string();
+    let mut imported_child = child.clone();
+    imported_child.kind = CategoryKind::Expense;
+    imported_child.updated_at = "2026-12-19T09:00:00.000Z".to_string();
+    let snap = SnapshotV1 {
+        schema_version: SNAPSHOT_SCHEMA_VERSION,
+        exported_at: "2026-12-19T09:30:00.000Z".to_string(),
+        source: Some("runecash_mobile".to_string()),
+        accounts: Vec::new(),
+        categories: vec![imported_root, imported_child],
+        transactions: Vec::new(),
+    };
+
+    let stats = store.import_snapshot_v1(&snap).unwrap();
+    assert_eq!(stats.applied, 2);
+    assert_eq!(
+        store.get_category(&root.id).unwrap().unwrap().kind,
+        CategoryKind::Expense
+    );
+    assert_eq!(
+        store.get_category(&child.id).unwrap().unwrap().kind,
+        CategoryKind::Expense
+    );
+}
+
+#[test]
+fn store_pull_applies_coordinated_category_kind_change() {
+    let store = Store::open_in_memory().unwrap();
+    let root = test_category(
+        "019b3500-0000-7000-8000-000000003011",
+        None,
+        CategoryKind::Expense,
+        "2026-12-19T08:00:00.000Z",
+    );
+    let child = test_category(
+        "019b3500-0000-7000-8000-000000003012",
+        Some(root.id.clone()),
+        CategoryKind::Expense,
+        "2026-12-19T08:01:00.000Z",
+    );
+    store.upsert_category(&root).unwrap();
+    store.upsert_category(&child).unwrap();
+
+    let mut pulled_root = root.clone();
+    pulled_root.kind = CategoryKind::Income;
+    pulled_root.updated_at = "2026-12-19T09:00:00.000Z".to_string();
+    let mut pulled_child = child.clone();
+    pulled_child.kind = CategoryKind::Income;
+    pulled_child.updated_at = "2026-12-19T09:00:00.000Z".to_string();
+
+    let stats = store
+        .apply_pulled_changes(
+            &[
+                SyncPullChange {
+                    server_seq: 1,
+                    payload: SyncEntityPayload::Category(pulled_root),
+                },
+                SyncPullChange {
+                    server_seq: 2,
+                    payload: SyncEntityPayload::Category(pulled_child),
+                },
+            ],
+            2,
+        )
+        .unwrap();
+
+    assert_eq!(stats.applied, 2);
+    assert_eq!(
+        store.get_category(&root.id).unwrap().unwrap().kind,
+        CategoryKind::Income
+    );
+    assert_eq!(
+        store.get_category(&child.id).unwrap().unwrap().kind,
+        CategoryKind::Income
+    );
+
+    let mut incompatible_root = store.get_category(&root.id).unwrap().unwrap();
+    incompatible_root.kind = CategoryKind::Expense;
+    incompatible_root.updated_at = "2026-12-19T10:00:00.000Z".to_string();
+    let err = store
+        .apply_pulled_changes(
+            &[SyncPullChange {
+                server_seq: 3,
+                payload: SyncEntityPayload::Category(incompatible_root),
+            }],
+            3,
+        )
+        .unwrap_err();
+    assert_eq!(err.domain_code(), Some("category_kind_mismatch"));
+    assert_eq!(
+        store.get_category(&root.id).unwrap().unwrap().kind,
+        CategoryKind::Income
+    );
+    assert_eq!(store.get_sync_state().unwrap().last_synced_seq, 2);
 }

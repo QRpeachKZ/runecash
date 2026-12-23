@@ -813,6 +813,7 @@ impl Store {
             next_seq,
             ..Default::default()
         };
+        let mut pending_categories: Vec<&Category> = Vec::new();
 
         for change in ordered {
             let etype = change.payload.entity_type();
@@ -870,8 +871,7 @@ impl Store {
                         stats.kept_local_dirty += 1;
                         continue;
                     }
-                    validate_category_in_tx(&tx, remote)?;
-                    upsert_category_tx(&tx, remote)?;
+                    pending_categories.push(remote);
                     if dirty {
                         tx.execute(
                             "DELETE FROM sync_outbox WHERE entity_type = 'category' AND entity_id = ?1 AND queued_updated_at <= ?2",
@@ -881,6 +881,10 @@ impl Store {
                     stats.applied += 1;
                 }
                 SyncEntityPayload::Transaction(remote) => {
+                    if !pending_categories.is_empty() {
+                        upsert_categories_coordinated_tx(&tx, &pending_categories)?;
+                        pending_categories.clear();
+                    }
                     remote.validate()?;
                     let local: Option<Transaction> = tx
                         .query_row(
@@ -908,6 +912,9 @@ impl Store {
                     stats.applied += 1;
                 }
             }
+        }
+        if !pending_categories.is_empty() {
+            upsert_categories_coordinated_tx(&tx, &pending_categories)?;
         }
 
         if let Some(pulled_from) = pulled_from_seq {
@@ -1197,6 +1204,17 @@ pub(crate) fn upsert_account_tx(tx: &SqlTx<'_>, acc: &Account) -> Result<(), Sto
     Ok(())
 }
 
+fn load_category_tx(tx: &SqlTx<'_>, id: &str) -> Result<Option<Category>, StoreError> {
+    tx.query_row(
+        "SELECT id, parent_id, name, kind, color, icon, updated_at, deleted_at
+         FROM categories WHERE id = ?1",
+        [id],
+        row_to_category,
+    )
+    .optional()
+    .map_err(StoreError::from)
+}
+
 pub(crate) fn validate_category_in_tx(tx: &SqlTx<'_>, cat: &Category) -> Result<(), StoreError> {
     if let Some(ref pid) = cat.parent_id {
         let parent: Option<Category> = tx
@@ -1267,6 +1285,162 @@ pub(crate) fn upsert_category_tx(tx: &SqlTx<'_>, cat: &Category) -> Result<(), S
             cat.deleted_at,
         ],
     )?;
+    Ok(())
+}
+
+/// Validates the final state of a batch of category upserts. Rows omitted from `cats`
+/// keep their current database version, while rows present in `cats` use their final version.
+/// This lets coordinated parent/child kind changes be checked as one atomic state transition
+/// instead of rejecting valid batches for their intermediate order.
+pub(crate) fn validate_category_batch_in_tx(
+    tx: &SqlTx<'_>,
+    cats: &[&Category],
+) -> Result<(), StoreError> {
+    let overlay: std::collections::HashMap<&str, &Category> =
+        cats.iter().map(|cat| (cat.id.as_str(), *cat)).collect();
+
+    for cat in cats.iter().copied() {
+        if let Some(ref pid) = cat.parent_id {
+            let parent_from_db;
+            let parent = if let Some(parent) = overlay.get(pid.as_str()) {
+                *parent
+            } else {
+                parent_from_db = load_category_tx(tx, pid)?.ok_or_else(|| {
+                    StoreError::Domain(DomainError::new(
+                        "foreign_key_missing",
+                        format!("Parent category '{pid}' does not exist"),
+                    ))
+                })?;
+                &parent_from_db
+            };
+            cat.validate_against_parent(parent)?;
+
+            let db_children: Vec<Category> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, parent_id, name, kind, color, icon, updated_at, deleted_at
+                     FROM categories WHERE parent_id = ?1",
+                )?;
+                stmt.query_map([&cat.id], row_to_category)?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            let mut has_active_children = false;
+            for child in &db_children {
+                if let Some(final_child) = overlay.get(child.id.as_str()) {
+                    if final_child.deleted_at.is_none()
+                        && final_child.parent_id.as_deref() == Some(cat.id.as_str())
+                    {
+                        has_active_children = true;
+                        break;
+                    }
+                } else if child.deleted_at.is_none() {
+                    has_active_children = true;
+                    break;
+                }
+            }
+            if !has_active_children {
+                has_active_children = cats.iter().any(|other| {
+                    other.id != cat.id
+                        && other.deleted_at.is_none()
+                        && other.parent_id.as_deref() == Some(cat.id.as_str())
+                });
+            }
+            if has_active_children {
+                return Err(StoreError::Domain(DomainError::new(
+                    "category_has_active_children",
+                    "Cannot move root category with active children to Level 2",
+                )));
+            }
+        }
+    }
+
+    for cat in cats
+        .iter()
+        .copied()
+        .filter(|cat| cat.parent_id.is_none() && cat.kind != CategoryKind::Both)
+    {
+        let db_children: Vec<Category> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, parent_id, name, kind, color, icon, updated_at, deleted_at
+                 FROM categories WHERE parent_id = ?1",
+            )?;
+            stmt.query_map([&cat.id], row_to_category)?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let mut final_child_kinds = Vec::new();
+        for child in &db_children {
+            if let Some(final_child) = overlay.get(child.id.as_str()) {
+                if final_child.deleted_at.is_none()
+                    && final_child.parent_id.as_deref() == Some(cat.id.as_str())
+                {
+                    final_child_kinds.push(final_child.kind);
+                }
+            } else if child.deleted_at.is_none() {
+                final_child_kinds.push(child.kind);
+            }
+        }
+        for other in cats.iter().copied() {
+            if other.id != cat.id
+                && other.deleted_at.is_none()
+                && other.parent_id.as_deref() == Some(cat.id.as_str())
+                && !db_children.iter().any(|child| child.id == other.id)
+            {
+                final_child_kinds.push(other.kind);
+            }
+        }
+        if final_child_kinds
+            .iter()
+            .any(|kind| !cat.kind.allows_child(*kind))
+        {
+            return Err(StoreError::Domain(DomainError::new(
+                "category_kind_mismatch",
+                "Cannot change root category kind while active subcategories have an incompatible kind",
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Applies category upserts as one atomic batch. Restrictive roots are temporarily broadened
+/// inside the SQLite transaction so coordinated child kind updates can execute before the
+/// root reaches its final restrictive kind. The temporary state never commits: either every
+/// final upsert succeeds or the whole transaction rolls back.
+pub(crate) fn upsert_categories_coordinated_tx(
+    tx: &SqlTx<'_>,
+    cats: &[&Category],
+) -> Result<(), StoreError> {
+    if cats.is_empty() {
+        return Ok(());
+    }
+    validate_category_batch_in_tx(tx, cats)?;
+
+    let mut roots = Vec::new();
+    let mut children = Vec::new();
+    for cat in cats.iter().copied() {
+        if cat.parent_id.is_none() {
+            roots.push(cat);
+        } else {
+            children.push(cat);
+        }
+    }
+
+    for cat in &roots {
+        match load_category_tx(tx, &cat.id)? {
+            None => upsert_category_tx(tx, cat)?,
+            Some(existing) if existing.kind != CategoryKind::Both && existing.kind != cat.kind => {
+                tx.execute(
+                    "UPDATE categories SET kind = 'both' WHERE id = ?1",
+                    [&cat.id],
+                )?;
+            }
+            Some(_) => {}
+        }
+    }
+    for cat in &children {
+        upsert_category_tx(tx, cat)?;
+    }
+    for cat in &roots {
+        upsert_category_tx(tx, cat)?;
+    }
     Ok(())
 }
 

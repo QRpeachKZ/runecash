@@ -8,7 +8,7 @@ use rusqlite::OptionalExtension;
 
 use crate::store::{
     Store, StoreError, enqueue_outbox_tx, row_to_account, row_to_category, row_to_transaction,
-    upsert_account_tx, upsert_category_tx, upsert_transaction_tx, validate_category_in_tx,
+    upsert_account_tx, upsert_categories_coordinated_tx, upsert_transaction_tx,
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -89,9 +89,11 @@ impl Store {
             }
         }
 
-        // 2. Root categories before child categories
+        // 2. Categories. Select final versions under LWW first, then apply them as one
+        // coordinated batch so parent/child kind changes do not fail on intermediate states.
         let mut ordered_cats: Vec<&Category> = snap.categories.iter().collect();
         ordered_cats.sort_by_key(|c| c.parent_id.is_some());
+        let mut cats_to_apply = Vec::new();
         for cat in ordered_cats {
             let existing: Option<Category> = tx
                 .query_row(
@@ -103,24 +105,24 @@ impl Store {
                 .optional()?;
             match existing {
                 None => {
-                    validate_category_in_tx(&tx, cat)?;
-                    upsert_category_tx(&tx, cat)?;
-                    enqueue_outbox_tx(&tx, SyncEntityType::Category, &cat.id, &cat.updated_at)?;
+                    cats_to_apply.push(cat);
                     stats.applied += 1;
                 }
                 Some(ref cur) if cur.canonical_eq(cat) => {
                     stats.noop += 1;
                 }
                 Some(ref cur) if cat.updated_at > cur.updated_at => {
-                    validate_category_in_tx(&tx, cat)?;
-                    upsert_category_tx(&tx, cat)?;
-                    enqueue_outbox_tx(&tx, SyncEntityType::Category, &cat.id, &cat.updated_at)?;
+                    cats_to_apply.push(cat);
                     stats.applied += 1;
                 }
                 Some(_) => {
                     stats.superseded += 1;
                 }
             }
+        }
+        upsert_categories_coordinated_tx(&tx, &cats_to_apply)?;
+        for cat in cats_to_apply {
+            enqueue_outbox_tx(&tx, SyncEntityType::Category, &cat.id, &cat.updated_at)?;
         }
 
         // 3. Transactions
