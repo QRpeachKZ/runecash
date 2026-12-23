@@ -586,6 +586,94 @@ fn store_transfer_leg_amount_edit_syncs_same_currency_and_keeps_cross_currency_i
 }
 
 #[test]
+fn store_transfer_note_edit_preserves_same_currency_fee_difference() {
+    let store = Store::open_in_memory().unwrap();
+    let rub_a = test_account(
+        "019b3500-0000-7000-8000-000000002c31",
+        "RUB fee source",
+        "RUB",
+        200_000,
+    );
+    let rub_b = test_account(
+        "019b3500-0000-7000-8000-000000002c32",
+        "RUB fee destination",
+        "RUB",
+        10_000,
+    );
+    let group = "019b3500-0000-7000-8000-000000002c33".to_string();
+    let mut out_leg = transfer_leg(
+        "019b3500-0000-7000-8000-000000002c34",
+        &rub_a.id,
+        &group,
+        TransactionType::TransferOut,
+        101_000,
+    );
+    let mut in_leg = transfer_leg(
+        "019b3500-0000-7000-8000-000000002c35",
+        &rub_b.id,
+        &group,
+        TransactionType::TransferIn,
+        100_000,
+    );
+    out_leg.status = TransactionStatus::Confirmed;
+    in_leg.status = TransactionStatus::Confirmed;
+
+    let snap = SnapshotV1 {
+        schema_version: SNAPSHOT_SCHEMA_VERSION,
+        exported_at: "2026-12-19T09:30:00.000Z".to_string(),
+        source: Some("runecash_mobile".to_string()),
+        accounts: vec![rub_a, rub_b],
+        categories: Vec::new(),
+        transactions: vec![out_leg.clone(), in_leg.clone()],
+    };
+    store.import_snapshot_v1(&snap).unwrap();
+
+    let mut note_edit = out_leg.clone();
+    note_edit.note = Some("fee included".to_string());
+    note_edit.updated_at = "2026-12-19T10:00:00.000Z".to_string();
+    store.update_transfer_leg(&note_edit, true).unwrap();
+
+    assert_eq!(
+        store
+            .get_transaction(&out_leg.id)
+            .unwrap()
+            .unwrap()
+            .amount_minor,
+        101_000
+    );
+    assert_eq!(
+        store
+            .get_transaction(&in_leg.id)
+            .unwrap()
+            .unwrap()
+            .amount_minor,
+        100_000
+    );
+
+    let mut amount_edit = store.get_transaction(&out_leg.id).unwrap().unwrap();
+    amount_edit.amount_minor = 102_000;
+    amount_edit.updated_at = "2026-12-19T10:01:00.000Z".to_string();
+    store.update_transfer_leg(&amount_edit, false).unwrap();
+
+    assert_eq!(
+        store
+            .get_transaction(&out_leg.id)
+            .unwrap()
+            .unwrap()
+            .amount_minor,
+        102_000
+    );
+    assert_eq!(
+        store
+            .get_transaction(&in_leg.id)
+            .unwrap()
+            .unwrap()
+            .amount_minor,
+        100_000
+    );
+}
+
+#[test]
 fn store_edits_and_soft_deletes_advance_updated_at_monotonically() {
     assert_eq!(
         advance_updated_at("2026-12-19T12:00:00.000Z", "2026-12-19T12:00:00.000Z").unwrap(),

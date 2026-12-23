@@ -437,8 +437,9 @@ impl Store {
     /// Upserts one transfer leg inside one `IMMEDIATE` transaction.
     /// - Always enforces strictly monotonic `updated_at` relative to the prior row.
     /// - When `propagate_status` is set, propagates `status` to the sibling leg.
-    /// - When both legs' accounts share the same currency, propagates `amount_minor` to the
-    ///   sibling leg so editing a same-currency transfer cannot silently create or destroy money.
+    /// - When both legs' accounts share the same currency and were previously equal, an explicit
+    ///   amount edit propagates `amount_minor` to the sibling leg. Pre-existing amount differences
+    ///   (for example transfer fees) stay independent and are never erased by note/status edits.
     ///   Cross-currency transfer legs stay independently editable.
     pub fn update_transfer_leg(
         &self,
@@ -450,15 +451,16 @@ impl Store {
         validate_tx_origin_and_fks(&sql_tx, leg)?;
 
         let mut updated_leg = leg.clone();
-        let prev_leg_updated: Option<String> = sql_tx
+        let prev_leg_state: Option<(String, i64)> = sql_tx
             .query_row(
-                "SELECT updated_at FROM transactions WHERE id = ?1",
+                "SELECT updated_at, amount_minor FROM transactions WHERE id = ?1",
                 [&updated_leg.id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if let Some(prev_ts) = prev_leg_updated {
-            updated_leg.updated_at = advance_updated_at(&prev_ts, &updated_leg.updated_at)?;
+        let prev_amount = prev_leg_state.as_ref().map(|(_, amount)| *amount);
+        if let Some((prev_ts, _)) = &prev_leg_state {
+            updated_leg.updated_at = advance_updated_at(prev_ts, &updated_leg.updated_at)?;
         }
 
         upsert_transaction_tx(&sql_tx, &updated_leg)?;
@@ -486,11 +488,12 @@ impl Store {
                     |r| r.get(0),
                 )?;
                 let same_currency = sibling_currency == leg_currency;
-                let amount_differs =
-                    same_currency && sibling.amount_minor != updated_leg.amount_minor;
+                let propagate_amount = same_currency
+                    && prev_amount == Some(sibling.amount_minor)
+                    && updated_leg.amount_minor != sibling.amount_minor;
                 let status_differs = propagate_status && sibling.status != updated_leg.status;
-                if amount_differs || status_differs {
-                    if same_currency {
+                if propagate_amount || status_differs {
+                    if propagate_amount {
                         sibling.amount_minor = updated_leg.amount_minor;
                     }
                     if propagate_status {
