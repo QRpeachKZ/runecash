@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+[ -r /etc/profile.d/runecash-toolchain.sh ] && . /etc/profile.d/runecash-toolchain.sh
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-3}"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MOBILE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+APP_DIR="$MOBILE_DIR/crates/runecash-app"
+DIST_DIR="$MOBILE_DIR/dist"
+OUT_APK="$DIST_DIR/runecash-debug.apk"
+BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/runecash-apk.XXXXXX")"
+mkdir -p "$DIST_DIR"
+trap 'rm -rf "$BUILD_DIR"' EXIT
+
+ANDROID_HOME="${ANDROID_HOME:-/opt/android-sdk}"
+ANDROID_NDK_LATEST_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_HOME/ndk/30.0.16248370}"
+KOTLIN_HOME="${KOTLIN_HOME:-/opt/kotlin}"
+BUILD_TOOLS="$ANDROID_HOME/build-tools/36.1.0"
+ANDROID_JAR="$ANDROID_HOME/platforms/android-35/android.jar"
+NDK_BIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+
+export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android26-clang"
+export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
+
+# 1. Cross-compile native library (arm64-v8a / API 26)
+cargo build --manifest-path "$MOBILE_DIR/Cargo.toml" \
+  --lib --target aarch64-linux-android -p runecash-app
+
+SO_SRC="$MOBILE_DIR/target/aarch64-linux-android/debug/librunecash_app.so"
+[ -f "$SO_SRC" ] || { echo "Missing compiled .so: $SO_SRC" >&2; exit 1; }
+
+# 2. Locate Rune's Kotlin host sources from Cargo git checkout
+RUNE_KT_DIR="$(find "${CARGO_HOME:-$HOME/.cargo}/git/checkouts" -path "*/332c602/crates/rune/android/src/main/java/dev/rune" -type d | head -n 1)"
+[ -n "$RUNE_KT_DIR" ] && [ -d "$RUNE_KT_DIR" ] || { echo "Could not locate Rune Kotlin host dir for rev 332c602" >&2; exit 1; }
+
+# 3. Link AndroidManifest.xml with aapt2
+UNALIGNED="$BUILD_DIR/unaligned.apk"
+"$BUILD_TOOLS/aapt2" link \
+  -I "$ANDROID_JAR" \
+  --manifest "$APP_DIR/android/AndroidManifest.xml" \
+  -o "$UNALIGNED"
+
+# 4. Compile Kotlin host + dex with d8 (expect zero warnings with kotlinc 2.2.21)
+mkdir -p "$BUILD_DIR/dex" "$BUILD_DIR/stage/lib/arm64-v8a"
+"$KOTLIN_HOME/bin/kotlinc" \
+  -cp "$ANDROID_JAR" \
+  -jvm-target 11 \
+  -d "$BUILD_DIR/classes.jar" \
+  "$RUNE_KT_DIR"/*.kt
+
+"$BUILD_TOOLS/d8" \
+  --lib "$ANDROID_JAR" \
+  --min-api 26 \
+  --output "$BUILD_DIR/dex" \
+  "$BUILD_DIR/classes.jar" \
+  "$KOTLIN_HOME/lib/kotlin-stdlib.jar"
+
+# 5. Strip debug symbols from staged .so (leaving host target/ .so untouched for symbolication)
+cp "$SO_SRC" "$BUILD_DIR/stage/lib/arm64-v8a/librunecash_app.so"
+"$NDK_BIN/llvm-strip" --strip-debug "$BUILD_DIR/stage/lib/arm64-v8a/librunecash_app.so"
+
+# 6. Pack classes*.dex and uncompressed 16 KiB-alignable native .so into unaligned.apk
+cp "$BUILD_DIR"/dex/classes*.dex "$BUILD_DIR/stage/"
+(
+  cd "$BUILD_DIR/stage"
+  python3 - "$UNALIGNED" <<'PY'
+import glob, sys, zipfile
+apk_path = sys.argv[1]
+with zipfile.ZipFile(apk_path, "a") as zf:
+    for dex in sorted(glob.glob("classes*.dex")):
+        zf.write(dex, dex, compress_type=zipfile.ZIP_DEFLATED)
+    zf.write(
+        "lib/arm64-v8a/librunecash_app.so",
+        "lib/arm64-v8a/librunecash_app.so",
+        compress_type=zipfile.ZIP_STORED,
+    )
+PY
+)
+
+# 7. Align to 16 KiB page boundary (-P 16 4)
+ALIGNED="$BUILD_DIR/aligned.apk"
+"$BUILD_TOOLS/zipalign" -f -P 16 4 "$UNALIGNED" "$ALIGNED"
+
+# 8. Generate debug keystore and sign + verify APK
+KEYSTORE="$BUILD_DIR/debug.keystore"
+keytool -genkeypair -noprompt \
+  -keystore "$KEYSTORE" \
+  -storepass android \
+  -keypass android \
+  -alias runecashdebug \
+  -keyalg RSA \
+  -keysize 2048 \
+  -validity 10000 \
+  -dname "CN=RuneCash Debug, OU=Mobile, O=RuneCash, L=Local, ST=Local, C=US" \
+  >/dev/null 2>&1
+
+"$BUILD_TOOLS/apksigner" sign \
+  --ks "$KEYSTORE" \
+  --ks-pass pass:android \
+  --key-pass pass:android \
+  --ks-key-alias runecashdebug \
+  --out "$OUT_APK" \
+  "$ALIGNED"
+
+"$BUILD_TOOLS/zipalign" -c -P 16 4 "$OUT_APK"
+"$BUILD_TOOLS/apksigner" verify --verbose "$OUT_APK" > "$BUILD_DIR/verify.txt"
+
+SIZE_BYTES="$(wc -c < "$OUT_APK")"
+printf 'PASS android-apk %s (%s bytes)\n' "$OUT_APK" "$SIZE_BYTES"
