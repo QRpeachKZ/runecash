@@ -417,10 +417,13 @@ impl Store {
         if legs.is_empty() {
             return Err(StoreError::NotFound(format!("Transfer group '{group_id}'")));
         }
+        let mut pair_version = deleted_at.clone();
+        for leg in &legs {
+            pair_version = advance_updated_at(&leg.updated_at, &pair_version)?;
+        }
         for leg in &mut legs {
-            let next_updated = advance_updated_at(&leg.updated_at, &deleted_at)?;
             leg.deleted_at = Some(deleted_at.clone());
-            leg.updated_at = next_updated;
+            leg.updated_at = pair_version.clone();
             upsert_transaction_tx(&sql_tx, leg)?;
             enqueue_outbox_tx(
                 &sql_tx,

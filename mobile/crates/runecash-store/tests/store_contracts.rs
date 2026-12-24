@@ -838,6 +838,59 @@ fn store_transfer_note_edit_versions_both_legs_for_atomic_lww() {
 }
 
 #[test]
+fn store_transfer_delete_uses_single_pair_version_when_leg_versions_differ() {
+    let store = Store::open_in_memory().unwrap();
+    let rub_a = test_account(
+        "019b3500-0000-7000-8000-000000003051",
+        "RUB delete source",
+        "RUB",
+        200_000,
+    );
+    let rub_b = test_account(
+        "019b3500-0000-7000-8000-000000003052",
+        "RUB delete destination",
+        "RUB",
+        10_000,
+    );
+    store.upsert_account(&rub_a).unwrap();
+    store.upsert_account(&rub_b).unwrap();
+
+    let group = "019b3500-0000-7000-8000-000000003053".to_string();
+    let mut out_leg = transfer_leg(
+        "019b3500-0000-7000-8000-000000003054",
+        &rub_a.id,
+        &group,
+        TransactionType::TransferOut,
+        100_000,
+    );
+    let mut in_leg = transfer_leg(
+        "019b3500-0000-7000-8000-000000003055",
+        &rub_b.id,
+        &group,
+        TransactionType::TransferIn,
+        100_000,
+    );
+    // Imported/migrated pairs may carry different leg versions. Use a deletion timestamp
+    // between them: per-leg monotonic advancement used to produce different delete versions.
+    out_leg.updated_at = "2026-12-19T10:00:00.000Z".to_string();
+    in_leg.updated_at = "2026-12-19T08:00:00.000Z".to_string();
+    store.create_transfer(&out_leg, &in_leg).unwrap();
+
+    store
+        .soft_delete_transfer_group(&group, "2026-12-19T09:00:00.000Z".to_string())
+        .unwrap();
+    let out_after = store.get_transaction(&out_leg.id).unwrap().unwrap();
+    let in_after = store.get_transaction(&in_leg.id).unwrap().unwrap();
+    assert!(out_after.deleted_at.is_some());
+    assert!(in_after.deleted_at.is_some());
+    assert_eq!(
+        out_after.updated_at, in_after.updated_at,
+        "delete must version the transfer pair atomically"
+    );
+    assert_eq!(out_after.updated_at, "2026-12-19T10:00:00.001Z");
+}
+
+#[test]
 fn store_edits_and_soft_deletes_advance_updated_at_monotonically() {
     assert_eq!(
         advance_updated_at("2026-12-19T12:00:00.000Z", "2026-12-19T12:00:00.000Z").unwrap(),
