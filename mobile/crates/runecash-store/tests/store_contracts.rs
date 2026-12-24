@@ -221,6 +221,20 @@ fn test_category(
     }
 }
 
+fn ack_all_outbox(store: &Store) {
+    loop {
+        let batch = store.pending_outbox_batch(500).unwrap();
+        if batch.is_empty() {
+            break;
+        }
+        let acked: Vec<_> = batch
+            .iter()
+            .map(|entry| (entry.entity_type, entry.entity_id.clone(), entry.local_rev))
+            .collect();
+        store.finish_push_batch(&acked, &[]).unwrap();
+    }
+}
+
 fn transfer_leg(
     id: &str,
     account_id: &str,
@@ -683,6 +697,138 @@ fn store_transfer_note_edit_preserves_same_currency_fee_difference() {
     );
     assert_eq!(
         store
+            .get_transaction(&in_leg.id)
+            .unwrap()
+            .unwrap()
+            .amount_minor,
+        100_000
+    );
+}
+
+#[test]
+fn store_transfer_note_edit_versions_both_legs_for_atomic_lww() {
+    let store_amount_editor = Store::open_in_memory().unwrap();
+    let store_note_editor = Store::open_in_memory().unwrap();
+    let rub_a = test_account(
+        "019b3500-0000-7000-8000-000000003041",
+        "RUB atomic source",
+        "RUB",
+        200_000,
+    );
+    let rub_b = test_account(
+        "019b3500-0000-7000-8000-000000003042",
+        "RUB atomic destination",
+        "RUB",
+        10_000,
+    );
+    let group = "019b3500-0000-7000-8000-000000003043".to_string();
+    let mut out_leg = transfer_leg(
+        "019b3500-0000-7000-8000-000000003044",
+        &rub_a.id,
+        &group,
+        TransactionType::TransferOut,
+        100_000,
+    );
+    let mut in_leg = transfer_leg(
+        "019b3500-0000-7000-8000-000000003045",
+        &rub_b.id,
+        &group,
+        TransactionType::TransferIn,
+        100_000,
+    );
+    out_leg.status = TransactionStatus::Confirmed;
+    in_leg.status = TransactionStatus::Confirmed;
+
+    for store in [&store_amount_editor, &store_note_editor] {
+        store.upsert_account(&rub_a).unwrap();
+        store.upsert_account(&rub_b).unwrap();
+        store.create_transfer(&out_leg, &in_leg).unwrap();
+        ack_all_outbox(store);
+    }
+
+    // Device A edits the amount offline; its store propagates it to both legs.
+    let mut amount_edit = store_amount_editor
+        .get_transaction(&out_leg.id)
+        .unwrap()
+        .unwrap();
+    amount_edit.amount_minor = 120_000;
+    amount_edit.updated_at = "2026-12-19T10:00:00.000Z".to_string();
+    store_amount_editor
+        .update_transfer_leg(&amount_edit, false)
+        .unwrap();
+
+    // Device B starts from the pre-edit pair and only adds a note. Even though the
+    // sibling's visible fields are unchanged, both legs must be versioned and queued
+    // together: sync resolves LWW per transaction row, not per transfer group.
+    let mut note_edit = store_note_editor
+        .get_transaction(&out_leg.id)
+        .unwrap()
+        .unwrap();
+    note_edit.note = Some("note wins later".to_string());
+    note_edit.updated_at = "2026-12-19T11:00:00.000Z".to_string();
+    store_note_editor
+        .update_transfer_leg(&note_edit, false)
+        .unwrap();
+
+    let note_batch = store_note_editor.pending_outbox_batch(500).unwrap();
+    let mut note_versions = note_batch
+        .iter()
+        .filter_map(|entry| match &entry.payload {
+            SyncEntityPayload::Transaction(tx)
+                if tx.transfer_group_id.as_deref() == Some(&group) =>
+            {
+                Some(tx.clone())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    note_versions.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut expected_ids = [out_leg.id.clone(), in_leg.id.clone()];
+    expected_ids.sort();
+    assert_eq!(
+        note_versions
+            .iter()
+            .map(|tx| tx.id.as_str())
+            .collect::<Vec<_>>(),
+        expected_ids
+            .iter()
+            .map(|id| id.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        note_versions
+            .iter()
+            .all(|tx| tx.updated_at == note_edit.updated_at),
+        "both transfer legs must carry the same atomic pair version"
+    );
+    assert!(
+        note_versions.iter().all(|tx| tx.amount_minor == 100_000),
+        "the note edit must carry forward the pre-edit amounts on both legs"
+    );
+
+    // Apply the rows Device B successfully pushed as server winners over Device A's
+    // offline amount edit. The pair must converge to 1000/1000, not 1000/1200.
+    let pulled = note_versions
+        .into_iter()
+        .enumerate()
+        .map(|(idx, tx)| SyncPullChange {
+            server_seq: idx as i64 + 1,
+            payload: SyncEntityPayload::Transaction(tx),
+        })
+        .collect::<Vec<_>>();
+    store_amount_editor
+        .apply_pulled_changes(&pulled, 2)
+        .unwrap();
+    assert_eq!(
+        store_amount_editor
+            .get_transaction(&out_leg.id)
+            .unwrap()
+            .unwrap()
+            .amount_minor,
+        100_000
+    );
+    assert_eq!(
+        store_amount_editor
             .get_transaction(&in_leg.id)
             .unwrap()
             .unwrap()

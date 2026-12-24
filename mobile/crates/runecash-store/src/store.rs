@@ -435,7 +435,8 @@ impl Store {
     }
 
     /// Upserts one transfer leg inside one `IMMEDIATE` transaction.
-    /// - Always enforces strictly monotonic `updated_at` relative to the prior row.
+    /// - Treats the transfer pair as one LWW conflict unit: every leg edit assigns the same
+    ///   strictly increasing `updated_at` pair version to both legs and queues both for sync.
     /// - When `propagate_status` is set, propagates `status` to the sibling leg.
     /// - When both legs' accounts share the same currency and were previously equal, an explicit
     ///   amount edit propagates `amount_minor` to the sibling leg. Pre-existing amount differences
@@ -459,9 +460,27 @@ impl Store {
             )
             .optional()?;
         let prev_amount = prev_leg_state.as_ref().map(|(_, amount)| *amount);
+
+        let siblings = if let Some(group_id) = &updated_leg.transfer_group_id {
+            load_transfer_pair_tx(&sql_tx, group_id)?
+        } else {
+            Vec::new()
+        };
+
+        // Sync resolves LWW independently per transaction row. A transfer edit therefore
+        // must version BOTH rows with one timestamp strictly newer than either previous row;
+        // otherwise a later note edit can win on one row while an older amount edit wins on
+        // its sibling, splitting the pair on the server.
+        let mut pair_version = updated_leg.updated_at.clone();
         if let Some((prev_ts, _)) = &prev_leg_state {
-            updated_leg.updated_at = advance_updated_at(prev_ts, &updated_leg.updated_at)?;
+            pair_version = advance_updated_at(prev_ts, &pair_version)?;
         }
+        for sibling in &siblings {
+            if sibling.id != updated_leg.id {
+                pair_version = advance_updated_at(&sibling.updated_at, &pair_version)?;
+            }
+        }
+        updated_leg.updated_at = pair_version.clone();
 
         upsert_transaction_tx(&sql_tx, &updated_leg)?;
         enqueue_outbox_tx(
@@ -471,13 +490,12 @@ impl Store {
             &updated_leg.updated_at,
         )?;
 
-        if let Some(group_id) = &updated_leg.transfer_group_id {
+        if updated_leg.transfer_group_id.is_some() {
             let leg_currency: String = sql_tx.query_row(
                 "SELECT currency FROM accounts WHERE id = ?1",
                 [&updated_leg.account_id],
                 |r| r.get(0),
             )?;
-            let siblings = load_transfer_pair_tx(&sql_tx, group_id)?;
             for mut sibling in siblings {
                 if sibling.id == updated_leg.id {
                     continue;
@@ -491,24 +509,20 @@ impl Store {
                 let propagate_amount = same_currency
                     && prev_amount == Some(sibling.amount_minor)
                     && updated_leg.amount_minor != sibling.amount_minor;
-                let status_differs = propagate_status && sibling.status != updated_leg.status;
-                if propagate_amount || status_differs {
-                    if propagate_amount {
-                        sibling.amount_minor = updated_leg.amount_minor;
-                    }
-                    if propagate_status {
-                        sibling.status = updated_leg.status;
-                    }
-                    sibling.updated_at =
-                        advance_updated_at(&sibling.updated_at, &updated_leg.updated_at)?;
-                    upsert_transaction_tx(&sql_tx, &sibling)?;
-                    enqueue_outbox_tx(
-                        &sql_tx,
-                        SyncEntityType::Transaction,
-                        &sibling.id,
-                        &sibling.updated_at,
-                    )?;
+                if propagate_amount {
+                    sibling.amount_minor = updated_leg.amount_minor;
                 }
+                if propagate_status {
+                    sibling.status = updated_leg.status;
+                }
+                sibling.updated_at = pair_version.clone();
+                upsert_transaction_tx(&sql_tx, &sibling)?;
+                enqueue_outbox_tx(
+                    &sql_tx,
+                    SyncEntityType::Transaction,
+                    &sibling.id,
+                    &sibling.updated_at,
+                )?;
             }
         }
         sql_tx.commit()?;
