@@ -578,3 +578,71 @@ def test_transfer_pair_invariants_sync_patch_and_db_trigger(
     assert part_res[0]["status"] == "applied"
     assert part_res[1]["status"] == "rejected"
     assert part_res[1]["reason_code"] == "foreign_key_missing"
+    # 7. Brand-new transfer pair arriving together with one missing destination account rolls
+    # back BOTH legs so no one-sided debit alters the source account's balance.
+    bal_before = {
+        a["id"]: a["confirmed_balance_minor"]
+        for a in api_client.get("/api/v1/accounts", headers=auth_headers("analyst_ro")).json()[
+            "accounts"
+        ]
+    }
+    g_new_bad = "019b3500-0000-7000-8000-000000008400"
+    r_new_bad = proxy_client.post(
+        "/api/v1/sync/push",
+        headers=auth_headers("mobile_sync", device_id="dev-transfer"),
+        json={
+            "protocol_version": 1,
+            "items": [
+                {
+                    "entity_type": "transaction",
+                    "entity": {
+                        "id": "019b3500-0000-7000-8000-000000008401",
+                        "account_id": acc_a,
+                        "category_id": None,
+                        "type": "transfer_out",
+                        "amount_minor": 10000,
+                        "occurred_at": "2026-12-19T12:00:00.000Z",
+                        "note": "New transfer missing dest",
+                        "tags": [],
+                        "transfer_group_id": g_new_bad,
+                        "status": "confirmed",
+                        "origin": "mobile",
+                        "updated_at": "2026-12-19T12:00:00.000Z",
+                        "deleted_at": None,
+                    },
+                },
+                {
+                    "entity_type": "transaction",
+                    "entity": {
+                        "id": "019b3500-0000-7000-8000-000000008402",
+                        "account_id": missing_acc,
+                        "category_id": None,
+                        "type": "transfer_in",
+                        "amount_minor": 10000,
+                        "occurred_at": "2026-12-19T12:00:00.000Z",
+                        "note": "New transfer missing dest",
+                        "tags": [],
+                        "transfer_group_id": g_new_bad,
+                        "status": "confirmed",
+                        "origin": "mobile",
+                        "updated_at": "2026-12-19T12:00:00.000Z",
+                        "deleted_at": None,
+                    },
+                },
+            ],
+        },
+    )
+    assert r_new_bad.status_code == 200
+    nb_res = r_new_bad.json()["results"]
+    assert nb_res[0]["status"] == "rejected"
+    assert nb_res[0]["reason_code"] == "invalid_transfer"
+    assert nb_res[1]["status"] == "rejected"
+    assert nb_res[1]["reason_code"] == "foreign_key_missing"
+
+    bal_after = {
+        a["id"]: a["confirmed_balance_minor"]
+        for a in api_client.get("/api/v1/accounts", headers=auth_headers("analyst_ro")).json()[
+            "accounts"
+        ]
+    }
+    assert bal_after == bal_before

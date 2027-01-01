@@ -458,3 +458,49 @@ def test_alembic_upgrade_from_0001_initial_preserves_data_and_supports_transfer_
         tx["updated_at"] = "2099-01-01T00:00:00.000Z"
     p_swap = _cli_import(swapped)
     assert p_swap.returncode == 0, p_swap.stderr
+
+def test_snapshot_roundtrip_long_deleted_category_chain_over_64_hops(
+    api_client: httpx.Client,
+) -> None:
+    """Devin BUG_0002: acyclic tombstone chain > 64 hops restores cleanly without false depth error."""
+    # Build an acyclic chain of 68 soft-deleted tombstones hanging off an active root, then
+    # reparent that root under a new root, export full snapshot, wipe DB, and restore cleanly.
+    chain_len = 70
+    ids = [f"019b3500-0000-7000-8000-00000000a{idx:03d}" for idx in range(chain_len)]
+    categories = []
+    for idx, cid in enumerate(ids):
+        is_deleted = idx >= 2
+        categories.append(
+            {
+                "id": cid,
+                "parent_id": None if idx == 0 else ids[idx - 1],
+                "name": f"Cat {idx}",
+                "kind": "expense",
+                "color": None,
+                "icon": None,
+                "updated_at": "2026-12-19T10:00:00.000Z",
+                "deleted_at": "2026-12-19T10:00:00.000Z" if is_deleted else None,
+            }
+        )
+
+    snap = {
+        "schema_version": 1,
+        "exported_at": "2026-12-19T12:00:00.000Z",
+        "accounts": [],
+        "categories": categories,
+        "transactions": [],
+    }
+    p1 = _cli_import(snap)
+    assert p1.returncode == 0, p1.stderr
+
+    exported = _cli_export()
+    assert len(exported["categories"]) == chain_len
+
+    reset_db()
+    p2 = _cli_import(exported)
+    assert p2.returncode == 0, p2.stderr
+
+    active = api_client.get("/api/v1/categories", headers=auth_headers("analyst_ro")).json()[
+        "categories"
+    ]
+    assert {c["id"] for c in active} == {ids[0], ids[1]}

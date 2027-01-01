@@ -10,6 +10,7 @@ from psycopg import Error as PgError
 from runecash_api.audit import write_audit_log
 from runecash_api.db import acquire_write_lock, next_server_seq, translate_pg_error
 from runecash_api.domain import (
+    UUIDV7_RE,
     check_category_kind_compatible,
     serialize_account_row,
     serialize_category_row,
@@ -605,18 +606,26 @@ def apply_push_batch(
     # Map each leg of a valid multi-leg transfer group to its full group so paired
     # updates (such as swapping A -> B to B -> A) apply inside one savepoint with
     # deferred transfer constraint validation.
-    valid_multi_leg_groups: dict[int, list[tuple[int, dict[str, Any]]]] = {}
-    for legs in batch_transfer_groups.values():
+    valid_multi_leg_groups: dict[int, tuple[str, list[tuple[int, dict[str, Any]]]]] = {}
+    for tg_id, legs in batch_transfer_groups.items():
         if len(legs) >= 2 and all(results[i] is None for i, _ in legs):
             for idx_i, _ in legs:
-                valid_multi_leg_groups[idx_i] = legs
+                valid_multi_leg_groups[idx_i] = (tg_id, legs)
 
     for orig_idx, item in indexed:
         if results[orig_idx] is not None:
             continue
 
         if orig_idx in valid_multi_leg_groups:
-            group_legs = valid_multi_leg_groups[orig_idx]
+            group_tg_id, group_legs = valid_multi_leg_groups[orig_idx]
+            is_new_group = (
+                UUIDV7_RE.match(group_tg_id) is None
+                or conn.execute(
+                    "SELECT 1 FROM transactions WHERE transfer_group_id = %s LIMIT 1",
+                    (group_tg_id,),
+                ).fetchone()
+                is None
+            )
             group_outcomes: dict[int, dict[str, Any]] = {}
             try:
                 with conn.transaction():
@@ -653,9 +662,32 @@ def apply_push_batch(
                                 "reason_code": translated.code if translated else "invalid_field",
                                 "message": translated.message if translated else str(exc),
                             }
+                    # For a brand-new transfer pair sent together in one batch, roll back both
+                    # legs if either leg failed validation so no one-sided debit/credit commits.
+                    if is_new_group and any(
+                        r["status"] == "rejected" for r in group_outcomes.values()
+                    ):
+                        raise ApiError(
+                            "invalid_transfer",
+                            "Companion leg of new transfer was rejected; rolled back transfer pair",
+                        )
                     conn.execute("SET CONSTRAINTS trg_transactions_transfer_invariants IMMEDIATE")
                 for leg_idx, leg_res in group_outcomes.items():
                     results[leg_idx] = leg_res
+            except ApiError as err:
+                for leg_idx, leg_ent in group_legs:
+                    prev_res = group_outcomes.get(leg_idx)
+                    if prev_res is not None and prev_res["status"] == "rejected":
+                        results[leg_idx] = prev_res
+                    else:
+                        results[leg_idx] = {
+                            "entity_type": "transaction",
+                            "entity_id": str(leg_ent.get("id", "")),
+                            "status": "rejected",
+                            "server_seq": None,
+                            "reason_code": err.code,
+                            "message": err.message,
+                        }
             except PgError as exc:
                 translated = translate_pg_error(exc)
                 code = translated.code if translated else "invalid_field"
