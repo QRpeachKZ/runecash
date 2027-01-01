@@ -29,7 +29,7 @@ class McpConfig:
 
 def load_mcp_config(*, require_auth_token: bool = False) -> McpConfig:
     origin = os.environ.get("RUNECASH_MCP_ORIGIN", "").strip()
-    if not origin or not AGENT_ORIGIN_RE.match(origin):
+    if not origin or not AGENT_ORIGIN_RE.fullmatch(origin):
         raise McpConfigError(
             f"Invalid or missing RUNECASH_MCP_ORIGIN={origin!r}: "
             "must match ^agent:[a-z0-9][a-z0-9_-]{0,47}$"

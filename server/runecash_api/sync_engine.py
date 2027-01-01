@@ -618,17 +618,17 @@ def apply_push_batch(
 
         if orig_idx in valid_multi_leg_groups:
             group_tg_id, group_legs = valid_multi_leg_groups[orig_idx]
-            is_new_group = (
-                UUIDV7_RE.match(group_tg_id) is None
-                or conn.execute(
-                    "SELECT 1 FROM transactions WHERE transfer_group_id = %s LIMIT 1",
-                    (group_tg_id,),
-                ).fetchone()
-                is None
-            )
             group_outcomes: dict[int, dict[str, Any]] = {}
             try:
                 with conn.transaction():
+                    is_new_group = (
+                        UUIDV7_RE.fullmatch(group_tg_id) is None
+                        or conn.execute(
+                            "SELECT 1 FROM transactions WHERE transfer_group_id = %s LIMIT 1",
+                            (group_tg_id,),
+                        ).fetchone()
+                        is None
+                    )
                     conn.execute("SET CONSTRAINTS trg_transactions_transfer_invariants DEFERRED")
                     for leg_idx, leg_ent in group_legs:
                         leg_id = str(leg_ent.get("id", ""))

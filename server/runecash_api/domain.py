@@ -77,7 +77,7 @@ def is_strict_int(value: Any) -> bool:
 
 
 def validate_uuidv7(value: Any, field: str = "id") -> str:
-    if not isinstance(value, str) or not UUIDV7_RE.match(value):
+    if not isinstance(value, str) or not UUIDV7_RE.fullmatch(value):
         raise ApiError(
             "invalid_uuidv7",
             f"Field '{field}' must be a canonical lowercase UUIDv7",
@@ -88,7 +88,7 @@ def validate_uuidv7(value: Any, field: str = "id") -> str:
 
 
 def validate_currency(value: Any) -> str:
-    if not isinstance(value, str) or not CURRENCY_RE.match(value):
+    if not isinstance(value, str) or not CURRENCY_RE.fullmatch(value):
         raise ApiError(
             "invalid_currency",
             "Currency must be a 3-letter uppercase ISO-4217 code",
@@ -99,7 +99,7 @@ def validate_currency(value: Any) -> str:
 
 
 def validate_timestamp(value: Any, field: str) -> datetime:
-    if not isinstance(value, str) or not TIMESTAMP_RE.match(value):
+    if not isinstance(value, str) or not TIMESTAMP_RE.fullmatch(value):
         raise ApiError(
             "invalid_timestamp",
             f"Field '{field}' must be UTC RFC 3339 with millisecond precision (YYYY-MM-DDTHH:MM:SS.sssZ)",
@@ -119,7 +119,7 @@ def validate_timestamp(value: Any, field: str) -> datetime:
 
 def parse_filter_timestamp(value: str, field: str, *, end_of_day: bool = False) -> datetime:
     """Accept UTC RFC 3339 ms or YYYY-MM-DD date string for query filters."""
-    if DATE_ONLY_RE.match(value):
+    if DATE_ONLY_RE.fullmatch(value):
         suffix = "T23:59:59.999Z" if end_of_day else "T00:00:00.000Z"
         return validate_timestamp(f"{value}{suffix}", field)
     return validate_timestamp(value, field)
@@ -132,7 +132,7 @@ def validate_optional_timestamp(value: Any, field: str) -> datetime | None:
 
 
 def validate_origin(value: Any) -> str:
-    if not isinstance(value, str) or not ORIGIN_RE.match(value):
+    if not isinstance(value, str) or not ORIGIN_RE.fullmatch(value):
         raise ApiError(
             "invalid_origin",
             "Field 'origin' does not match required origin format",
@@ -143,7 +143,7 @@ def validate_origin(value: Any) -> str:
 
 
 def validate_agent_origin(value: Any) -> str:
-    if not isinstance(value, str) or not AGENT_ORIGIN_RE.match(value):
+    if not isinstance(value, str) or not AGENT_ORIGIN_RE.fullmatch(value):
         raise ApiError(
             "invalid_origin",
             "Agent origin must match ^agent:[a-z0-9][a-z0-9_-]{0,47}$",
@@ -154,7 +154,7 @@ def validate_agent_origin(value: Any) -> str:
 
 
 def validate_device_id(value: str | None) -> str:
-    if not isinstance(value, str) or not DEVICE_ID_RE.match(value):
+    if not isinstance(value, str) or not DEVICE_ID_RE.fullmatch(value):
         raise ApiError(
             "invalid_device_id",
             "Header 'X-Device-Id' is required and must match ^[a-zA-Z0-9._-]{1,64}$",

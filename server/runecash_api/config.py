@@ -64,7 +64,7 @@ def _parse_agent_tokens(raw_json: str, mobile_token: str) -> list[TokenRecord]:
             raise RuntimeError("Each agent token value must be an object with 'origin' and 'permissions'")
         origin = meta.get("origin")
         permissions = meta.get("permissions")
-        if not isinstance(origin, str) or not AGENT_ORIGIN_RE.match(origin):
+        if not isinstance(origin, str) or not AGENT_ORIGIN_RE.fullmatch(origin):
             raise RuntimeError(
                 f"Invalid agent origin '{origin}': must match ^agent:[a-z0-9][a-z0-9_-]{{0,47}}$"
             )

@@ -646,3 +646,79 @@ def test_transfer_pair_invariants_sync_patch_and_db_trigger(
         ]
     }
     assert bal_after == bal_before
+    # 8. Malformed transfer_group_id with trailing newline rejects both legs as invalid_uuidv7
+    # without rolling back unrelated valid entities in the same batch.
+    good_sibling_acc = "019b3500-0000-7000-8000-000000008599"
+    bad_tg_nl = "019b3500-0000-7000-8000-000000008500\n"
+    r_nl = proxy_client.post(
+        "/api/v1/sync/push",
+        headers=auth_headers("mobile_sync", device_id="dev-transfer"),
+        json={
+            "protocol_version": 1,
+            "items": [
+                {
+                    "entity_type": "account",
+                    "entity": {
+                        "id": good_sibling_acc,
+                        "name": "Surviving Sibling Acc",
+                        "currency": "EUR",
+                        "opening_balance_minor": 0,
+                        "opening_balance_at": "2026-12-01T00:00:00.000Z",
+                        "archived_at": None,
+                        "updated_at": "2026-12-19T12:05:00.000Z",
+                        "deleted_at": None,
+                    },
+                },
+                {
+                    "entity_type": "transaction",
+                    "entity": {
+                        "id": "019b3500-0000-7000-8000-000000008501",
+                        "account_id": acc_a,
+                        "category_id": None,
+                        "type": "transfer_out",
+                        "amount_minor": 500,
+                        "occurred_at": "2026-12-19T12:05:00.000Z",
+                        "note": None,
+                        "tags": [],
+                        "transfer_group_id": bad_tg_nl,
+                        "status": "confirmed",
+                        "origin": "mobile",
+                        "updated_at": "2026-12-19T12:05:00.000Z",
+                        "deleted_at": None,
+                    },
+                },
+                {
+                    "entity_type": "transaction",
+                    "entity": {
+                        "id": "019b3500-0000-7000-8000-000000008502",
+                        "account_id": acc_b,
+                        "category_id": None,
+                        "type": "transfer_in",
+                        "amount_minor": 500,
+                        "occurred_at": "2026-12-19T12:05:00.000Z",
+                        "note": None,
+                        "tags": [],
+                        "transfer_group_id": bad_tg_nl,
+                        "status": "confirmed",
+                        "origin": "mobile",
+                        "updated_at": "2026-12-19T12:05:00.000Z",
+                        "deleted_at": None,
+                    },
+                },
+            ],
+        },
+    )
+    assert r_nl.status_code == 200
+    nl_res = r_nl.json()["results"]
+    assert nl_res[0]["status"] == "applied"
+    assert nl_res[1]["status"] == "rejected"
+    assert nl_res[1]["reason_code"] == "invalid_uuidv7"
+    assert nl_res[2]["status"] == "rejected"
+    assert nl_res[2]["reason_code"] == "invalid_uuidv7"
+    accs_nl = {
+        a["id"]
+        for a in api_client.get("/api/v1/accounts", headers=auth_headers("analyst_ro")).json()[
+            "accounts"
+        ]
+    }
+    assert good_sibling_acc in accs_nl
