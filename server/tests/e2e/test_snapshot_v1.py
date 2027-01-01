@@ -347,6 +347,34 @@ def test_snapshot_roundtrip_with_soft_deleted_category_tombstones_and_parent_cha
     res = undelete.json()["results"][0]
     assert res["status"] == "rejected"
     assert res["reason_code"] == "category_depth_exceeded"
+    # 5. Tombstone cycle (A -> B -> A among soft-deleted categories) MUST be rejected
+    # so exported snapshots always stay acyclic and restorable into an empty DB.
+    cycle_push = proxy_client.post(
+        "/api/v1/sync/push",
+        headers=auth_headers("mobile_sync", device_id="dev-cycle"),
+        json={
+            "protocol_version": 1,
+            "items": [
+                {
+                    "entity_type": "category",
+                    "entity": {
+                        "id": root_b,
+                        "parent_id": root_a,
+                        "name": "Root B",
+                        "kind": "both",
+                        "color": None,
+                        "icon": None,
+                        "updated_at": "2099-01-01T00:00:00.000Z",
+                        "deleted_at": "2099-01-01T00:00:00.000Z",
+                    },
+                }
+            ],
+        },
+    )
+    assert cycle_push.status_code == 200
+    c_res = cycle_push.json()["results"][0]
+    assert c_res["status"] == "rejected"
+    assert c_res["reason_code"] == "category_self_parent"
 
 
 def test_alembic_upgrade_from_0001_initial_preserves_data_and_supports_transfer_swap(

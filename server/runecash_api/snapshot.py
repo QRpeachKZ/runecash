@@ -218,6 +218,19 @@ def _validate_snapshot_strict(
                     f"categories[{idx}] ({cat['id']}) references missing parent_id '{pid}'",
                     details={"array": "categories", "index": idx, "entity_id": cat["id"]},
                 )
+            # Reject cycles of any length (including among soft-deleted tombstones)
+            cur_pid = parent["parent_id"]
+            visited = {cat["id"], pid}
+            while cur_pid is not None:
+                if cur_pid in visited:
+                    raise ApiError(
+                        "category_self_parent",
+                        f"categories[{idx}] ({cat['id']}) forms a cycle in category hierarchy",
+                        details={"array": "categories", "index": idx, "entity_id": cat["id"]},
+                    )
+                visited.add(cur_pid)
+                anc = combined_cats.get(cur_pid)
+                cur_pid = anc["parent_id"] if anc is not None else None
             if effective["deleted_at"] is None and parent["parent_id"] is not None:
                 raise ApiError(
                     "category_depth_exceeded",

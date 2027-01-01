@@ -86,6 +86,21 @@ def _validate_category_db_invariants(
                 "foreign_key_missing",
                 f"Parent category '{parent_id}' does not exist",
             )
+        # Prevent cycles of any length (including among tombstones)
+        cur_parent = str(parent["parent_id"]) if parent["parent_id"] is not None else None
+        visited: set[str] = {entity["id"], parent_id}
+        while cur_parent is not None:
+            if cur_parent in visited:
+                raise ApiError(
+                    "category_self_parent",
+                    "Category hierarchy cannot contain a cycle",
+                    details={"category_id": entity["id"]},
+                )
+            visited.add(cur_parent)
+            anc = conn.execute(
+                "SELECT parent_id FROM categories WHERE id = %s", (cur_parent,)
+            ).fetchone()
+            cur_parent = str(anc["parent_id"]) if anc and anc["parent_id"] is not None else None
         if entity["deleted_at"] is None and parent["parent_id"] is not None:
             raise ApiError(
                 "category_depth_exceeded",
@@ -602,44 +617,62 @@ def apply_push_batch(
 
         if orig_idx in valid_multi_leg_groups:
             group_legs = valid_multi_leg_groups[orig_idx]
+            group_outcomes: dict[int, dict[str, Any]] = {}
             try:
                 with conn.transaction():
                     conn.execute("SET CONSTRAINTS trg_transactions_transfer_invariants DEFERRED")
-                    group_outcomes: list[tuple[int, dict[str, Any]]] = []
                     for leg_idx, leg_ent in group_legs:
-                        leg_res = apply_single_entity(
-                            conn,
-                            entity_type="transaction",
-                            raw_entity=leg_ent,
-                            actor=actor,
-                            metadata_extra={"device_id": device_id},
-                            defer_transfer_db_check=True,
-                        )
-                        group_outcomes.append((leg_idx, leg_res))
+                        leg_id = str(leg_ent.get("id", ""))
+                        try:
+                            with conn.transaction():
+                                leg_res = apply_single_entity(
+                                    conn,
+                                    entity_type="transaction",
+                                    raw_entity=leg_ent,
+                                    actor=actor,
+                                    metadata_extra={"device_id": device_id},
+                                    defer_transfer_db_check=True,
+                                )
+                            group_outcomes[leg_idx] = leg_res
+                        except ApiError as err:
+                            group_outcomes[leg_idx] = {
+                                "entity_type": "transaction",
+                                "entity_id": leg_id,
+                                "status": "rejected",
+                                "server_seq": None,
+                                "reason_code": err.code,
+                                "message": err.message,
+                            }
+                        except PgError as exc:
+                            translated = translate_pg_error(exc)
+                            group_outcomes[leg_idx] = {
+                                "entity_type": "transaction",
+                                "entity_id": leg_id,
+                                "status": "rejected",
+                                "server_seq": None,
+                                "reason_code": translated.code if translated else "invalid_field",
+                                "message": translated.message if translated else str(exc),
+                            }
                     conn.execute("SET CONSTRAINTS trg_transactions_transfer_invariants IMMEDIATE")
-                for leg_idx, leg_res in group_outcomes:
+                for leg_idx, leg_res in group_outcomes.items():
                     results[leg_idx] = leg_res
-            except ApiError as err:
-                for leg_idx, leg_ent in group_legs:
-                    results[leg_idx] = {
-                        "entity_type": "transaction",
-                        "entity_id": str(leg_ent.get("id", "")),
-                        "status": "rejected",
-                        "server_seq": None,
-                        "reason_code": err.code,
-                        "message": err.message,
-                    }
             except PgError as exc:
                 translated = translate_pg_error(exc)
+                code = translated.code if translated else "invalid_field"
+                msg = translated.message if translated else str(exc)
                 for leg_idx, leg_ent in group_legs:
-                    results[leg_idx] = {
-                        "entity_type": "transaction",
-                        "entity_id": str(leg_ent.get("id", "")),
-                        "status": "rejected",
-                        "server_seq": None,
-                        "reason_code": translated.code if translated else "invalid_field",
-                        "message": translated.message if translated else str(exc),
-                    }
+                    prev_res = group_outcomes.get(leg_idx)
+                    if prev_res is not None and prev_res["status"] == "rejected":
+                        results[leg_idx] = prev_res
+                    else:
+                        results[leg_idx] = {
+                            "entity_type": "transaction",
+                            "entity_id": str(leg_ent.get("id", "")),
+                            "status": "rejected",
+                            "server_seq": None,
+                            "reason_code": code,
+                            "message": msg,
+                        }
             continue
 
         if not isinstance(item, dict):

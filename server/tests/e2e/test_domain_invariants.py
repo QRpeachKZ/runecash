@@ -526,3 +526,55 @@ def test_transfer_pair_invariants_sync_patch_and_db_trigger(
     }
     assert txs_after[out_id]["account_id"] == acc_b
     assert txs_after[in_id]["account_id"] == acc_a
+    # 6. Independent valid leg note update still commits when sibling leg has missing FK account
+    missing_acc = "019b3500-0000-7000-8000-000000008999"
+    r_partial = proxy_client.post(
+        "/api/v1/sync/push",
+        headers=auth_headers("mobile_sync", device_id="dev-transfer"),
+        json={
+            "protocol_version": 1,
+            "items": [
+                {
+                    "entity_type": "transaction",
+                    "entity": {
+                        "id": out_id,
+                        "account_id": acc_b,
+                        "category_id": None,
+                        "type": "transfer_out",
+                        "amount_minor": 100,
+                        "occurred_at": "2026-12-19T10:05:00.000Z",
+                        "note": "Independent note update kept",
+                        "tags": [],
+                        "transfer_group_id": g_valid,
+                        "status": "confirmed",
+                        "origin": "agent:hermes",
+                        "updated_at": "2099-01-02T00:00:00.000Z",
+                        "deleted_at": None,
+                    },
+                },
+                {
+                    "entity_type": "transaction",
+                    "entity": {
+                        "id": in_id,
+                        "account_id": missing_acc,
+                        "category_id": None,
+                        "type": "transfer_in",
+                        "amount_minor": 9500,
+                        "occurred_at": "2026-12-19T10:05:00.000Z",
+                        "note": "Bad missing account",
+                        "tags": [],
+                        "transfer_group_id": g_valid,
+                        "status": "confirmed",
+                        "origin": "agent:hermes",
+                        "updated_at": "2099-01-02T00:00:00.000Z",
+                        "deleted_at": None,
+                    },
+                },
+            ],
+        },
+    )
+    assert r_partial.status_code == 200
+    part_res = r_partial.json()["results"]
+    assert part_res[0]["status"] == "applied"
+    assert part_res[1]["status"] == "rejected"
+    assert part_res[1]["reason_code"] == "foreign_key_missing"

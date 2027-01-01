@@ -34,6 +34,26 @@ def upgrade() -> None:
                         USING ERRCODE = '23503';
                 END IF;
 
+                -- Reject cycles of any length (even across soft-deleted tombstones) so full
+                -- snapshots remain acyclic and restorable into an empty database.
+                DECLARE
+                    cur_parent UUID := parent_rec.parent_id;
+                    hops INT := 0;
+                BEGIN
+                    WHILE cur_parent IS NOT NULL LOOP
+                        IF cur_parent = NEW.id THEN
+                            RAISE EXCEPTION 'category_self_parent: category hierarchy cannot contain a cycle'
+                                USING ERRCODE = '23514';
+                        END IF;
+                        hops := hops + 1;
+                        IF hops > 64 THEN
+                            RAISE EXCEPTION 'category_depth_exceeded: category hierarchy chain too deep'
+                                USING ERRCODE = '23514';
+                        END IF;
+                        SELECT parent_id INTO cur_parent FROM categories WHERE id = cur_parent;
+                    END LOOP;
+                END;
+
                 -- Soft-deleted tombstones retain parent_id != id and FK existence,
                 -- but skip active-tree depth and kind checks so restoring snapshots
                 -- after a parent was narrowed or reparented never fails.
