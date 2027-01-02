@@ -1,0 +1,1 @@
+"""RuneCash server tests."""

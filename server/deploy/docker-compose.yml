@@ -1,0 +1,112 @@
+services:
+  runecash-db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-runecash}
+      POSTGRES_USER: ${POSTGRES_USER:-runecash}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+    volumes:
+      - runecash_pgdata:/var/lib/postgresql/data
+    networks:
+      - runecash_internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 5s
+
+  runecash-api:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.api
+    restart: unless-stopped
+    environment:
+      RUNECASH_DATABASE_URL: postgresql://${POSTGRES_USER:-runecash}:${POSTGRES_PASSWORD:-}@runecash-db:5432/${POSTGRES_DB:-runecash}
+      RUNECASH_MOBILE_TOKEN: ${RUNECASH_MOBILE_TOKEN:-}
+      RUNECASH_AGENT_TOKENS_JSON: ${RUNECASH_AGENT_TOKENS_JSON:-}
+      RUNECASH_AUTO_MIGRATE: "true"
+    depends_on:
+      runecash-db:
+        condition: service_healthy
+    networks:
+      - runecash_internal
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3)",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 5s
+
+  reverse-proxy:
+    image: caddy:2.9-alpine
+    restart: unless-stopped
+    environment:
+      RUNECASH_DOMAIN: ${RUNECASH_DOMAIN:-runecash.example.com}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      runecash-api:
+        condition: service_healthy
+    networks:
+      - runecash_internal
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:2019/config/ >/dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 3s
+
+  runecash-mcp-hermes:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.mcp
+    restart: unless-stopped
+    environment:
+      RUNECASH_MCP_ORIGIN: ${RUNECASH_MCP_HERMES_ORIGIN:-agent:hermes}
+      RUNECASH_MCP_PERMISSIONS: ${RUNECASH_MCP_HERMES_PERMISSIONS:-read_write}
+      RUNECASH_API_URL: http://runecash-api:8000
+      RUNECASH_API_TOKEN: ${RUNECASH_HERMES_TOKEN:-}
+      RUNECASH_MCP_AUTH_TOKEN: ${RUNECASH_MCP_HERMES_AUTH_TOKEN:-}
+      RUNECASH_MCP_HOST: "0.0.0.0"
+      RUNECASH_MCP_PORT: "8090"
+    ports:
+      - "127.0.0.1:${RUNECASH_MCP_HERMES_PORT:-8090}:8090"
+    depends_on:
+      runecash-api:
+        condition: service_healthy
+    networks:
+      - runecash_internal
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=3)",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 3s
+
+networks:
+  runecash_internal:
+    driver: bridge
+
+volumes:
+  runecash_pgdata:
+  caddy_data:
+  caddy_config:
