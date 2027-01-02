@@ -355,7 +355,35 @@ impl Store {
         in_leg: &Transaction,
     ) -> Result<(), StoreError> {
         validate_transfer_pair(out_leg, in_leg)?;
-        let sql_tx = self.conn.unchecked_transaction()?;
+        let Some(group_id) = out_leg.transfer_group_id.as_deref() else {
+            return Err(StoreError::Domain(DomainError::new(
+                "invalid_transfer",
+                "Transfer pair requires non-null transfer_group_id",
+            )));
+        };
+        let sql_tx = SqlTx::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let existing_group_rows: i64 = sql_tx.query_row(
+            "SELECT COUNT(*) FROM transactions WHERE transfer_group_id = ?1",
+            [group_id],
+            |r| r.get(0),
+        )?;
+        if existing_group_rows > 0 {
+            return Err(StoreError::Domain(DomainError::new(
+                "invalid_transfer",
+                format!("Transfer group '{group_id}' already exists"),
+            )));
+        }
+        let existing_leg_rows: i64 = sql_tx.query_row(
+            "SELECT COUNT(*) FROM transactions WHERE id = ?1 OR id = ?2",
+            params![&out_leg.id, &in_leg.id],
+            |r| r.get(0),
+        )?;
+        if existing_leg_rows > 0 {
+            return Err(StoreError::Domain(DomainError::new(
+                "invalid_transfer",
+                "Transfer leg transaction id already exists",
+            )));
+        }
         validate_tx_origin_and_fks(&sql_tx, out_leg)?;
         validate_tx_origin_and_fks(&sql_tx, in_leg)?;
         upsert_transaction_tx(&sql_tx, out_leg)?;
@@ -571,26 +599,43 @@ impl Store {
 
     /// Reads up to `limit` pending outbox entries (non-rejected first, in topological order).
     /// Dependency barriers enforced in SQL BEFORE `LIMIT`:
-    /// - Level-2 child categories wait until their parent category is no longer pending in `sync_outbox`.
-    /// - Transactions wait until their `account_id` and non-null `category_id` are no longer pending in `sync_outbox`.
-    ///
-    /// This prevents a batch cut (or starter seed / snapshot bootstrap) from sending dependents ahead
-    /// of unacked parents and getting them permanently marked rejected with `foreign_key_missing`.
+    /// - Categories are ordered by ancestor depth (roots -> L2 -> deeper tombstone chains) so a
+    ///   pending parent and its pending child can co-batch together within `limit` (required when
+    ///   a child is soft-deleted and its root is narrowed/reparented offline), while still holding
+    ///   children back whenever a pending ancestor was rejected or did not fit in `limit`.
+    /// - Transactions wait until their `account_id` and non-null `category_id` are no longer
+    ///   pending in `sync_outbox`.
     pub fn pending_outbox_batch(&self, limit: usize) -> Result<Vec<OutboxEntry>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT o.entity_type, o.entity_id, o.queued_updated_at, o.local_rev, o.last_error_code, o.last_error_message
+            "WITH RECURSIVE cat_anc(cat_id, cur_id, depth, blocked) AS (
+               SELECT c.id, c.parent_id, 0, 0
+               FROM categories c
+               JOIN sync_outbox o ON o.entity_type = 'category' AND o.entity_id = c.id
+               WHERE o.last_error_code IS NULL
+               UNION ALL
+               SELECT a.cat_id,
+                      p.parent_id,
+                      a.depth + 1,
+                      CASE
+                        WHEN po.entity_id IS NOT NULL AND po.last_error_code IS NOT NULL THEN 1
+                        ELSE a.blocked
+                      END
+               FROM cat_anc a
+               JOIN categories p ON p.id = a.cur_id
+               LEFT JOIN sync_outbox po ON po.entity_type = 'category' AND po.entity_id = p.id
+               WHERE a.cur_id IS NOT NULL AND a.depth < 1024
+             ),
+             cat_meta AS (
+               SELECT cat_id, MAX(depth) AS depth, MAX(blocked) AS blocked
+               FROM cat_anc
+               GROUP BY cat_id
+             )
+             SELECT o.entity_type, o.entity_id, o.queued_updated_at, o.local_rev, o.last_error_code, o.last_error_message
              FROM sync_outbox o
-             LEFT JOIN categories c ON o.entity_type = 'category' AND c.id = o.entity_id
+             LEFT JOIN cat_meta cm ON o.entity_type = 'category' AND cm.cat_id = o.entity_id
              LEFT JOIN transactions t ON o.entity_type = 'transaction' AND t.id = o.entity_id
              WHERE o.last_error_code IS NULL
-               AND (
-                 o.entity_type != 'category'
-                 OR c.parent_id IS NULL
-                 OR NOT EXISTS (
-                   SELECT 1 FROM sync_outbox p
-                   WHERE p.entity_type = 'category' AND p.entity_id = c.parent_id
-                 )
-               )
+               AND (o.entity_type != 'category' OR COALESCE(cm.blocked, 0) = 0)
                AND (
                  o.entity_type != 'transaction'
                  OR (
@@ -613,7 +658,7 @@ impl Store {
                  WHEN 'category' THEN 1
                  ELSE 2
                END ASC,
-               CASE WHEN o.entity_type = 'category' AND c.parent_id IS NOT NULL THEN 1 ELSE 0 END ASC,
+               CASE WHEN o.entity_type = 'category' THEN COALESCE(cm.depth, 0) ELSE 0 END ASC,
                o.queued_updated_at ASC
              LIMIT ?1",
         )?;
@@ -663,9 +708,29 @@ impl Store {
             });
         }
 
-        // Ensure root categories strictly precede child categories in the batch.
-        entries.sort_by_key(|e| e.payload.topological_tier());
-        Ok(entries)
+        // Preserve strict depth ordering from SQL while filtering out any child category
+        // whose pending parent did not fit inside `limit`.
+        let selected_cat_ids: std::collections::HashSet<String> = entries
+            .iter()
+            .filter_map(|e| match &e.payload {
+                SyncEntityPayload::Category(c) => Some(c.id.clone()),
+                _ => None,
+            })
+            .collect();
+        let mut filtered = Vec::with_capacity(entries.len());
+        for entry in entries {
+            if let SyncEntityPayload::Category(ref cat) = entry.payload
+                && let Some(ref pid) = cat.parent_id
+                && !selected_cat_ids.contains(pid)
+                && self
+                    .outbox_local_rev(SyncEntityType::Category, pid)?
+                    .is_some()
+            {
+                continue;
+            }
+            filtered.push(entry);
+        }
+        Ok(filtered)
     }
 
     /// Captures the active sync target and monotonic config version at the start of a sync cycle.
@@ -1459,6 +1524,18 @@ pub(crate) fn upsert_categories_coordinated_tx(
     }
     validate_category_batch_in_tx(tx, cats)?;
 
+    // Pre-apply tombstones on already-existing active rows so subsequent root narrowing
+    // or reparenting in the same batch never aborts with `category_has_active_children`
+    // or `category_kind_mismatch` against a child being soft-deleted in this batch.
+    for cat in cats.iter().copied() {
+        if let Some(ref deleted_at) = cat.deleted_at {
+            tx.execute(
+                "UPDATE categories SET deleted_at = ?2 WHERE id = ?1 AND deleted_at IS NULL",
+                params![&cat.id, deleted_at],
+            )?;
+        }
+    }
+
     let mut roots = Vec::new();
     let mut children = Vec::new();
     for cat in cats.iter().copied() {
@@ -1489,9 +1566,12 @@ pub(crate) fn upsert_categories_coordinated_tx(
     }
     // Topologically order children so any parent (including a reparented root that now
     // sits above a soft-deleted tombstone child) is inserted before its descendants.
+    // Within the same depth, move already-existing children before demoting existing roots.
     let child_by_id: std::collections::HashMap<&str, &Category> =
         children.iter().map(|cat| (cat.id.as_str(), *cat)).collect();
     let mut depth_cache: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::with_capacity(children.len());
+    let mut existing_root_flags: std::collections::HashMap<&str, bool> =
         std::collections::HashMap::with_capacity(children.len());
     for cat in &children {
         let mut depth = 0usize;
@@ -1509,8 +1589,19 @@ pub(crate) fn upsert_categories_coordinated_tx(
             }
         }
         depth_cache.insert(cat.id.as_str(), depth);
+        let is_existing_root =
+            load_category_tx(tx, &cat.id)?.is_some_and(|existing| existing.parent_id.is_none());
+        existing_root_flags.insert(cat.id.as_str(), is_existing_root);
     }
-    children.sort_by_key(|cat| depth_cache.get(cat.id.as_str()).copied().unwrap_or(0));
+    children.sort_by_key(|cat| {
+        (
+            depth_cache.get(cat.id.as_str()).copied().unwrap_or(0),
+            existing_root_flags
+                .get(cat.id.as_str())
+                .copied()
+                .unwrap_or(false),
+        )
+    });
     for cat in &children {
         upsert_category_tx(tx, cat)?;
     }

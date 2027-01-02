@@ -23,16 +23,16 @@
 
 | Проверка | Команда | Результат (код / числа / время) | Лог / артефакт |
 |---|---|---|---|
-| Frozen Contracts | `just contracts-test` | exit 0 · 5/5 PASS · 6 ms | `/tmp/runecash-e2e/contracts/` |
-| Mobile Gate | `just mobile-gate` | exit 0 · fmt 413 ms, clippy 3419 ms, test 2881 ms (34 passed, 0 failed) | `/tmp/runecash-e2e/mobile/{fmt,clippy,test}.log` |
-| Server Gate | `just server-gate` | exit 0 · lint 1085 ms, test 97637 ms (25 passed, 0 failed, Compose E2E) | `/tmp/runecash-e2e/server/{lint,test}.log` |
-| Two-Halves Sync E2E | `just sync-e2e` | exit 0 · 8/8 journeys PASS · 32027 ms | `/tmp/runecash-e2e/sync/e2e.log` |
-| Track C Migration E2E | `just migration-e2e` | exit 0 · 28 passed, 0 failed · 11800 ms | `/tmp/runecash-e2e/migration/e2e.log` |
+| Frozen Contracts | `just contracts-test` | exit 0 · 5/5 PASS · 2 ms | `/tmp/runecash-e2e/contracts/` |
+| Mobile Gate | `just mobile-gate` | exit 0 · fmt 216 ms, clippy 219 ms, test 723 ms (36 passed, 0 failed) | `/tmp/runecash-e2e/mobile/{fmt,clippy,test}.log` |
+| Server Gate | `just server-gate` | exit 0 · lint 23 ms, test 96943 ms (25 passed, 0 failed, Compose E2E) | `/tmp/runecash-e2e/server/{lint,test}.log` |
+| Two-Halves Sync E2E | `just sync-e2e` | exit 0 · 8/8 journeys PASS (включая двунаправленный Journey 7) · 29300 ms | `/tmp/runecash-e2e/sync/e2e.log` |
+| Track C Migration E2E | `just migration-e2e` | exit 0 · 28 passed, 0 failed · 9707 ms | `/tmp/runecash-e2e/migration/e2e.log` |
 | Full Root Gate | `just gate` | exit 0 · все 5 сьютов, 0 SKIP | `/tmp/runecash-e2e/` |
-| Headless Rune UI E2E | `just mobile-e2e` | exit 0 · 7/7 checks PASS · 11125 ms | `/tmp/runecash-e2e/mobile/e2e.log` |
+| Headless Rune UI E2E | `just mobile-e2e` | exit 0 · 7/7 checks PASS · 9815 ms | `/tmp/runecash-e2e/mobile/e2e.log` |
 | Headless Rune Visual PNGs | `just mobile-visual` | exit 0 · 6/6 PNGs captured · 15405 ms | `/tmp/runecash-e2e/visual/01..06-*.png` |
-| Android Debug APK | `just android-apk` | exit 0 · 159,838,689 B (152.4 MiB) · `zipalign -P 16` + `apksigner` OK · 90774 ms | `mobile/dist/runecash-debug.apk` (gitignored) |
-| Android Release APK | `bash mobile/scripts/build-android-apk.sh --release` | exit 0 · 27,632,097 B (26.35 MiB) · `zipalign -P 16` + `apksigner` + `JNI_OnLoad` OK | `mobile/dist/runecash-release.apk` + Shared File Space `deliverables/runecash-android-apk.zip` (13.62 MiB) |
+| Android Debug APK | `just android-apk` | exit 0 · 159,859,169 B (152.5 MiB) · `zipalign -P 16` + `apksigner` OK · 38234 ms | `mobile/dist/runecash-debug.apk` (gitignored) |
+| Android Release APK | `bash mobile/scripts/build-android-apk.sh --release` | exit 0 · 27,632,097 B (26.35 MiB, SHA-256 `35ded46bf227b8e7cc635fd5add1a1aeaa7600e5de219aa7f564370d032d1343`) · `zipalign -P 16` + `apksigner` + `JNI_OnLoad` OK | `mobile/dist/runecash-release.apk` + Shared File Space `deliverables/runecash-android-apk.zip` v2 (13.62 MiB) |
 | P-014 Audit | Grep/Glob по `mobile/`, `server/`, `tools/` | 0 `#[cfg(test)]`, 0 `tests/unit/`; только долговечные контрактные/E2E-сьюты | — |
 
 ## Left to do

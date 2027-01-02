@@ -36,6 +36,8 @@ cleanup() {
   rm -rf "${WORK_DIR}"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # 1. Build real Rust mobile binaries (runecash-sync-cli + runecash-app)
 if ! cargo build --manifest-path "${MOBILE_DIR}/Cargo.toml" \

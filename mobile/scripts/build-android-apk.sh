@@ -87,7 +87,11 @@ if [ "$BUILD_MODE" = "release" ]; then
 fi
 "$BUILD_TOOLS/d8" "${D8_ARGS[@]}" "$BUILD_DIR/classes.jar" "$KOTLIN_HOME/lib/kotlin-stdlib.jar"
 
-# 5. Strip staged .so (leaving host target/ .so untouched for symbolication)
+# 5. Strip staged .so.
+# Note: --release already strips .symtab via [profile.release] (`strip = "symbols"` in
+# mobile/Cargo.toml) while preserving dynamic exports like `JNI_OnLoad` in .dynsym;
+# `llvm-strip --strip-unneeded` ensures no extra non-dynamic symbols remain on the staged copy.
+# --debug keeps target/ unstripped for host symbolication and strips debug sections from the staged copy.
 cp "$SO_SRC" "$BUILD_DIR/stage/lib/arm64-v8a/librunecash_app.so"
 if [ "$BUILD_MODE" = "release" ]; then
   "$NDK_BIN/llvm-strip" --strip-unneeded "$BUILD_DIR/stage/lib/arm64-v8a/librunecash_app.so"
@@ -117,21 +121,22 @@ PY
 ALIGNED="$BUILD_DIR/aligned.apk"
 "$BUILD_TOOLS/zipalign" -f -P 16 4 "$UNALIGNED" "$ALIGNED"
 
-# 8. Sign + verify APK (uses RUNECASH_KEYSTORE when provided, else ephemeral self-signed keystore)
+# 8. Sign + verify APK (uses RUNECASH_KEYSTORE when provided, else ephemeral self-signed keystore).
+# Passwords are passed strictly via environment variables (env:KS_PASS / env:KEY_PASS), never argv.
 if [ -n "${RUNECASH_KEYSTORE:-}" ]; then
   KEYSTORE="$RUNECASH_KEYSTORE"
-  KS_PASS="${RUNECASH_KEYSTORE_PASS:?RUNECASH_KEYSTORE_PASS is required when RUNECASH_KEYSTORE is set}"
-  KEY_PASS="${RUNECASH_KEY_PASS:-$KS_PASS}"
+  export KS_PASS="${RUNECASH_KEYSTORE_PASS:?RUNECASH_KEYSTORE_PASS is required when RUNECASH_KEYSTORE is set}"
+  export KEY_PASS="${RUNECASH_KEY_PASS:-$KS_PASS}"
   KEY_ALIAS="${RUNECASH_KEY_ALIAS:-runecash}"
 else
   KEYSTORE="$BUILD_DIR/runecash-${BUILD_MODE}.keystore"
-  KS_PASS="android"
-  KEY_PASS="android"
+  export KS_PASS="android"
+  export KEY_PASS="android"
   KEY_ALIAS="runecash${BUILD_MODE}"
   keytool -genkeypair -noprompt \
     -keystore "$KEYSTORE" \
-    -storepass "$KS_PASS" \
-    -keypass "$KEY_PASS" \
+    -storepass:env KS_PASS \
+    -keypass:env KEY_PASS \
     -alias "$KEY_ALIAS" \
     -keyalg RSA \
     -keysize 2048 \
@@ -142,8 +147,8 @@ fi
 
 "$BUILD_TOOLS/apksigner" sign \
   --ks "$KEYSTORE" \
-  --ks-pass "pass:$KS_PASS" \
-  --key-pass "pass:$KEY_PASS" \
+  --ks-pass env:KS_PASS \
+  --key-pass env:KEY_PASS \
   --ks-key-alias "$KEY_ALIAS" \
   --out "$OUT_APK" \
   "$ALIGNED"

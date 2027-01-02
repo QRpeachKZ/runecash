@@ -858,42 +858,122 @@ wb.save(out_path)
 
     # -------------------------------------------------------------------------
     # Journey 7: Category Tombstone Cross-Half Compatibility (L-1 / D-016)
+    #   Direction A: Server -> Mobile Pull onto an ALREADY-POPULATED mobile DB
+    #                (soft-deleted child + reparented/narrowed root) + snapshot round-trip
+    #   Direction B: Mobile -> Server Push on an ALREADY-SYNCED DB
+    #                (soft-deleted child + reparented/narrowed root co-batched without deadlock)
     # -------------------------------------------------------------------------
     def journey_7() -> None:
         headers = {"Authorization": f"Bearer {HERMES_API_TOKEN}"}
+        dest_root_id = "019b3500-0000-7000-8000-00000000e700"
         root_id = "019b3500-0000-7000-8000-00000000e701"
         child_id = "019b3500-0000-7000-8000-00000000e702"
+        push_dest_id = "019b3500-0000-7000-8000-00000000e710"
+        push_root_id = "019b3500-0000-7000-8000-00000000e711"
+        push_child_id = "019b3500-0000-7000-8000-00000000e712"
+
         with httpx.Client(base_url=API_URL, timeout=15.0) as api:
-            r1 = api.post(
-                "/api/v1/categories",
-                headers=headers,
-                json={"id": root_id, "parent_id": None, "name": "Mixed Root L1", "kind": "both"},
-            )
-            assert r1.status_code == 201, r1.text
-            r2 = api.post(
-                "/api/v1/categories",
-                headers=headers,
-                json={"id": child_id, "parent_id": root_id, "name": "Old Bonus L1", "kind": "income"},
-            )
-            assert r2.status_code == 201, r2.text
+            for cid, pid, name, kind in (
+                (dest_root_id, None, "Dest Root L1", "expense"),
+                (root_id, None, "Mixed Root L1", "both"),
+                (child_id, root_id, "Old Bonus L1", "income"),
+                (push_dest_id, None, "Mobile Push Dest", "expense"),
+                (push_root_id, None, "Mobile Push Root", "both"),
+                (push_child_id, push_root_id, "Mobile Push Child", "income"),
+            ):
+                resp = api.post(
+                    "/api/v1/categories",
+                    headers=headers,
+                    json={"id": cid, "parent_id": pid, "name": name, "kind": kind},
+                )
+                assert resp.status_code == 201, resp.text
+
+        # Sync first so mobile SQLite is ALREADY POPULATED with active trees for both directions.
+        seed_sync = h.sync_cli("sync-now", log_name="j7-sync-seed-active.json")
+        assert seed_sync["pull"]["applied"] >= 6, seed_sync
+
+        # Direction A: Server soft-deletes child_id, then narrows + reparents root_id under dest_root_id
+        with httpx.Client(base_url=API_URL, timeout=15.0) as api:
             r3 = api.delete(f"/api/v1/categories/{child_id}", headers=headers)
             assert r3.status_code == 200, r3.text
-            r4 = api.patch(f"/api/v1/categories/{root_id}", headers=headers, json={"kind": "expense"})
+            r4 = api.patch(
+                f"/api/v1/categories/{root_id}",
+                headers=headers,
+                json={"kind": "expense", "parent_id": dest_root_id},
+            )
             assert r4.status_code == 200, r4.text
 
-        # Mobile pull must succeed cleanly with zero errors
-        l1_sync = h.sync_cli("sync-now", log_name="j7-sync-l1.json")
+        # Mobile pull onto already-populated DB must succeed cleanly with zero errors (F-1)
+        l1_sync = h.sync_cli("sync-now", log_name="j7-sync-l1-pull.json")
         assert l1_sync["pull"]["applied"] >= 2, l1_sync
 
         with sqlite3.connect(h.mobile_db) as con:
             r_row = con.execute(
-                "SELECT kind, deleted_at FROM categories WHERE id = ?", (root_id,)
+                "SELECT parent_id, kind, deleted_at FROM categories WHERE id = ?", (root_id,)
             ).fetchone()
             c_row = con.execute(
-                "SELECT kind, deleted_at FROM categories WHERE id = ?", (child_id,)
+                "SELECT parent_id, kind, deleted_at FROM categories WHERE id = ?", (child_id,)
             ).fetchone()
-        assert r_row == ("expense", None), r_row
-        assert c_row is not None and c_row[0] == "income" and c_row[1] is not None, c_row
+        assert r_row == (dest_root_id, "expense", None), r_row
+        assert c_row is not None and c_row[0] == root_id and c_row[1] == "income" and c_row[2] is not None
+
+        # Direction B: On mobile, soft-delete push_child_id AND narrow+reparent push_root_id
+        # under push_dest_id via snapshot import, then sync-now must co-batch and apply BOTH
+        # on the server with zero deadlock (F-2 / BUG_0003)!
+        now_del = _fmt_utc_ms(datetime.now(UTC) + timedelta(seconds=3))
+        now_rep = _fmt_utc_ms(datetime.now(UTC) + timedelta(seconds=4))
+        mob_snap_path = h.work_dir / "j7_mobile_push_delta.json"
+        mob_snap_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "exported_at": now_rep,
+                    "source": "runecash_e2e",
+                    "accounts": [],
+                    "categories": [
+                        {
+                            "id": push_root_id,
+                            "parent_id": push_dest_id,
+                            "name": "Mobile Push Root",
+                            "kind": "expense",
+                            "color": None,
+                            "icon": None,
+                            "updated_at": now_rep,
+                            "deleted_at": None,
+                        },
+                        {
+                            "id": push_child_id,
+                            "parent_id": push_root_id,
+                            "name": "Mobile Push Child",
+                            "kind": "income",
+                            "color": None,
+                            "icon": None,
+                            "updated_at": now_del,
+                            "deleted_at": now_del,
+                        },
+                    ],
+                    "transactions": [],
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        imp_delta = h.sync_cli("import-snapshot", str(mob_snap_path), log_name="j7-mobile-import-delta.json")
+        assert imp_delta["applied"] == 2, imp_delta
+
+        push_sync = h.sync_cli("sync-now", log_name="j7-sync-l1-push.json")
+        assert push_sync["push"]["applied"] == 2, push_sync
+        assert push_sync["push"]["rejected"] == 0, push_sync
+
+        pg_cats = h.psql_json(
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json) "
+            "FROM (SELECT id::text, parent_id::text, kind, deleted_at FROM categories "
+            f"WHERE id IN ('{push_root_id}', '{push_child_id}')) t;"
+        )
+        pg_map = {row["id"]: row for row in pg_cats}
+        assert pg_map[push_root_id]["parent_id"] == push_dest_id, pg_map
+        assert pg_map[push_root_id]["kind"] == "expense", pg_map
+        assert pg_map[push_child_id]["deleted_at"] is not None, pg_map
 
         # Full snapshot export + fresh DB import round-trip must succeed cleanly
         rt_snap = h.work_dir / "l1_roundtrip_snapshot.json"
