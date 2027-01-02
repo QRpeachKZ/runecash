@@ -485,30 +485,30 @@ fn store_outbox_holds_transactions_until_account_and_child_category_acked() {
     store.upsert_category(&child).unwrap();
     store.upsert_transaction(&tx).unwrap();
 
-    // Batch 1: ONLY account + root category (child waits for root; tx waits for account & child).
+    // Small limit (2): account + root category fit; child is held back because it didn't fit
+    // and tx waits for both account & child.
+    let b_small = store.pending_outbox_batch(2).unwrap();
+    let b_small_ids: Vec<&str> = b_small.iter().map(|e| e.entity_id.as_str()).collect();
+    assert_eq!(b_small_ids, vec![acc.id.as_str(), root.id.as_str()]);
+
+    // Full batch (500): account + root + child co-batch together in strict topological order,
+    // while tx STILL waits until both its account and child category are acked.
     let b1 = store.pending_outbox_batch(500).unwrap();
     let b1_ids: Vec<&str> = b1.iter().map(|e| e.entity_id.as_str()).collect();
-    assert_eq!(b1_ids, vec![acc.id.as_str(), root.id.as_str()]);
+    assert_eq!(
+        b1_ids,
+        vec![acc.id.as_str(), root.id.as_str(), child.id.as_str()]
+    );
     let ack1: Vec<_> = b1
         .iter()
         .map(|e| (e.entity_type, e.entity_id.clone(), e.local_rev))
         .collect();
     store.finish_push_batch(&ack1, &[]).unwrap();
 
-    // Batch 2: ONLY child category (tx still waits for child category to be acked).
+    // Batch 2: transaction is now eligible once both its account and child category are acked.
     let b2 = store.pending_outbox_batch(500).unwrap();
     let b2_ids: Vec<&str> = b2.iter().map(|e| e.entity_id.as_str()).collect();
-    assert_eq!(b2_ids, vec![child.id.as_str()]);
-    let ack2: Vec<_> = b2
-        .iter()
-        .map(|e| (e.entity_type, e.entity_id.clone(), e.local_rev))
-        .collect();
-    store.finish_push_batch(&ack2, &[]).unwrap();
-
-    // Batch 3: transaction is now eligible once both its account and child category are acked.
-    let b3 = store.pending_outbox_batch(500).unwrap();
-    let b3_ids: Vec<&str> = b3.iter().map(|e| e.entity_id.as_str()).collect();
-    assert_eq!(b3_ids, vec![tx.id.as_str()]);
+    assert_eq!(b2_ids, vec![tx.id.as_str()]);
 }
 
 #[test]
@@ -1318,4 +1318,340 @@ fn store_pull_applies_coordinated_category_kind_change() {
         CategoryKind::Income
     );
     assert_eq!(store.get_sync_state().unwrap().last_synced_seq, 2);
+}
+
+#[test]
+fn store_category_tombstone_allows_narrowed_or_reparented_root_and_rejects_cycles() {
+    let source = Store::open_in_memory().unwrap();
+    let root = test_category(
+        "019b3500-0000-7000-8000-000000003101",
+        None,
+        CategoryKind::Both,
+        "2026-12-19T08:00:00.000Z",
+    );
+    let other_root = test_category(
+        "019b3500-0000-7000-8000-000000003102",
+        None,
+        CategoryKind::Expense,
+        "2026-12-19T08:00:00.000Z",
+    );
+    let income_child = test_category(
+        "019b3500-0000-7000-8000-000000003103",
+        Some(root.id.clone()),
+        CategoryKind::Income,
+        "2026-12-19T08:01:00.000Z",
+    );
+    source.upsert_category(&root).unwrap();
+    source.upsert_category(&other_root).unwrap();
+    source.upsert_category(&income_child).unwrap();
+
+    // Soft-delete the income child, then narrow root kind from Both -> Expense.
+    let deleted_child = source
+        .soft_delete_category(&income_child.id, "2026-12-19T09:00:00.000Z".to_string())
+        .unwrap();
+    let mut narrowed_root = root.clone();
+    narrowed_root.kind = CategoryKind::Expense;
+    narrowed_root.updated_at = "2026-12-19T09:01:00.000Z".to_string();
+    source.upsert_category(&narrowed_root).unwrap();
+
+    // 1. Export with tombstones and import into a fresh SQLite DB.
+    let exported = source.export_snapshot_v1(true).unwrap();
+    let fresh_import = Store::open_in_memory().unwrap();
+    let import_stats = fresh_import.import_snapshot_v1(&exported).unwrap();
+    assert_eq!(import_stats.applied, 3);
+    assert_eq!(
+        fresh_import.get_category(&root.id).unwrap().unwrap().kind,
+        CategoryKind::Expense
+    );
+    assert!(
+        fresh_import
+            .get_category(&income_child.id)
+            .unwrap()
+            .unwrap()
+            .deleted_at
+            .is_some()
+    );
+
+    // 2. Apply the same narrowed root + soft-deleted incompatible child via apply_pulled_changes.
+    let fresh_pull = Store::open_in_memory().unwrap();
+    let pull_stats = fresh_pull
+        .apply_pulled_changes(
+            &[
+                SyncPullChange {
+                    server_seq: 1,
+                    payload: SyncEntityPayload::Category(narrowed_root.clone()),
+                },
+                SyncPullChange {
+                    server_seq: 2,
+                    payload: SyncEntityPayload::Category(deleted_child.clone()),
+                },
+            ],
+            2,
+        )
+        .unwrap();
+    assert_eq!(pull_stats.applied, 2);
+
+    // 3. Reparenting narrowed_root (now with only tombstone child) under other_root creates a
+    //    valid depth-3 tombstone chain that must also snapshot-roundtrip and pull cleanly.
+    let mut reparented_root = narrowed_root.clone();
+    reparented_root.parent_id = Some(other_root.id.clone());
+    reparented_root.updated_at = "2026-12-19T09:02:00.000Z".to_string();
+    source.upsert_category(&reparented_root).unwrap();
+
+    let exported_reparented = source.export_snapshot_v1(true).unwrap();
+    let fresh_reparented = Store::open_in_memory().unwrap();
+    fresh_reparented
+        .import_snapshot_v1(&exported_reparented)
+        .unwrap();
+    assert_eq!(
+        fresh_reparented
+            .get_category(&root.id)
+            .unwrap()
+            .unwrap()
+            .parent_id,
+        Some(other_root.id.clone())
+    );
+
+    // 4. Un-deleting the tombstone child re-enforces active-tree depth and kind invariants.
+    let mut undeleted_kind = deleted_child.clone();
+    undeleted_kind.deleted_at = None;
+    undeleted_kind.updated_at = "2026-12-19T09:05:00.000Z".to_string();
+    let kind_err = fresh_import.upsert_category(&undeleted_kind).unwrap_err();
+    assert_eq!(kind_err.domain_code(), Some("category_kind_mismatch"));
+
+    let mut undeleted_depth = deleted_child.clone();
+    undeleted_depth.kind = CategoryKind::Expense;
+    undeleted_depth.deleted_at = None;
+    undeleted_depth.updated_at = "2026-12-19T09:06:00.000Z".to_string();
+    let depth_err = fresh_reparented
+        .upsert_category(&undeleted_depth)
+        .unwrap_err();
+    assert_eq!(depth_err.domain_code(), Some("category_depth_exceeded"));
+
+    // 5. Cycles across tombstones are still rejected everywhere (store, snapshot, pull).
+    let mut cyclic_parent = other_root.clone();
+    cyclic_parent.parent_id = Some(income_child.id.clone());
+    cyclic_parent.deleted_at = Some("2026-12-19T09:10:00.000Z".to_string());
+    cyclic_parent.updated_at = "2026-12-19T09:10:00.000Z".to_string();
+    let cycle_err = source.upsert_category(&cyclic_parent).unwrap_err();
+    assert_eq!(cycle_err.domain_code(), Some("category_self_parent"));
+
+    let mut cyclic_snap = exported_reparented.clone();
+    for cat in &mut cyclic_snap.categories {
+        if cat.id == other_root.id {
+            cat.parent_id = Some(income_child.id.clone());
+            cat.deleted_at = Some("2026-12-19T09:10:00.000Z".to_string());
+            cat.updated_at = "2026-12-19T09:10:00.000Z".to_string();
+        }
+    }
+    let snap_cycle_err = cyclic_snap.validate().unwrap_err();
+    assert_eq!(snap_cycle_err.code, "category_self_parent");
+}
+
+#[test]
+fn store_pull_and_snapshot_apply_reparented_root_with_soft_deleted_child_on_populated_db() {
+    // Regression for F-1 / BUG_0001: on an ALREADY-POPULATED DB containing
+    // (other_root, root R, active child C), receiving (soft-deleted C, reparented R) in
+    // one batch via either `apply_pulled_changes` or `import_snapshot_v1` must succeed.
+    let other_root = test_category(
+        "019b3500-0000-7000-8000-000000003201",
+        None,
+        CategoryKind::Expense,
+        "2026-12-19T08:00:00.000Z",
+    );
+    let root_r = test_category(
+        "019b3500-0000-7000-8000-000000003202",
+        None,
+        CategoryKind::Both,
+        "2026-12-19T08:00:00.000Z",
+    );
+    let active_child = test_category(
+        "019b3500-0000-7000-8000-000000003203",
+        Some(root_r.id.clone()),
+        CategoryKind::Income,
+        "2026-12-19T08:01:00.000Z",
+    );
+
+    let mut deleted_child = active_child.clone();
+    deleted_child.deleted_at = Some("2026-12-19T09:00:00.000Z".to_string());
+    deleted_child.updated_at = "2026-12-19T09:00:00.000Z".to_string();
+
+    let mut reparented_r = root_r.clone();
+    reparented_r.parent_id = Some(other_root.id.clone());
+    reparented_r.kind = CategoryKind::Expense;
+    reparented_r.updated_at = "2026-12-19T09:01:00.000Z".to_string();
+
+    // 1. Sync Pull onto an already-synced DB
+    let pull_store = Store::open_in_memory().unwrap();
+    pull_store.upsert_category(&other_root).unwrap();
+    pull_store.upsert_category(&root_r).unwrap();
+    pull_store.upsert_category(&active_child).unwrap();
+    ack_all_outbox(&pull_store);
+
+    let pull_stats = pull_store
+        .apply_pulled_changes(
+            &[
+                SyncPullChange {
+                    server_seq: 10,
+                    payload: SyncEntityPayload::Category(deleted_child.clone()),
+                },
+                SyncPullChange {
+                    server_seq: 11,
+                    payload: SyncEntityPayload::Category(reparented_r.clone()),
+                },
+            ],
+            11,
+        )
+        .unwrap();
+    assert_eq!(pull_stats.applied, 2);
+    assert_eq!(
+        pull_store
+            .get_category(&root_r.id)
+            .unwrap()
+            .unwrap()
+            .parent_id,
+        Some(other_root.id.clone())
+    );
+    assert!(
+        pull_store
+            .get_category(&active_child.id)
+            .unwrap()
+            .unwrap()
+            .deleted_at
+            .is_some()
+    );
+
+    // 2. Snapshot Import onto an already-populated DB
+    let snap_store = Store::open_in_memory().unwrap();
+    snap_store.upsert_category(&other_root).unwrap();
+    snap_store.upsert_category(&root_r).unwrap();
+    snap_store.upsert_category(&active_child).unwrap();
+    ack_all_outbox(&snap_store);
+
+    let snap = SnapshotV1 {
+        schema_version: SNAPSHOT_SCHEMA_VERSION,
+        exported_at: "2026-12-19T09:05:00.000Z".to_string(),
+        source: Some("runecash_mobile".to_string()),
+        accounts: Vec::new(),
+        categories: vec![
+            other_root.clone(),
+            reparented_r.clone(),
+            deleted_child.clone(),
+        ],
+        transactions: Vec::new(),
+    };
+    let imp_stats = snap_store.import_snapshot_v1(&snap).unwrap();
+    assert_eq!(imp_stats.applied, 2);
+    assert_eq!(imp_stats.noop, 1);
+    assert_eq!(
+        snap_store
+            .get_category(&root_r.id)
+            .unwrap()
+            .unwrap()
+            .parent_id,
+        Some(other_root.id.clone())
+    );
+
+    // 3. Outbox co-batches reparented_r AND deleted_child together so push never deadlocks!
+    let batch = snap_store.pending_outbox_batch(500).unwrap();
+    let batch_ids: Vec<&str> = batch.iter().map(|e| e.entity_id.as_str()).collect();
+    assert_eq!(
+        batch_ids,
+        vec![reparented_r.id.as_str(), deleted_child.id.as_str()],
+        "reparented parent and tombstoned child must co-batch in parent-before-child order"
+    );
+
+    // If the parent is marked rejected in outbox, the child MUST be held back.
+    snap_store
+        .finish_push_batch(
+            &[],
+            &[(
+                SyncEntityType::Category,
+                reparented_r.id.clone(),
+                batch[0].local_rev,
+                "invalid_field".to_string(),
+                Some("simulated rejection".to_string()),
+            )],
+        )
+        .unwrap();
+    let after_reject = snap_store.pending_outbox_batch(500).unwrap();
+    assert!(
+        after_reject.is_empty(),
+        "child must be held back when pending parent has last_error_code set"
+    );
+}
+
+#[test]
+fn store_create_transfer_rejects_duplicate_group_id_and_preserves_balances() {
+    let store = Store::open_in_memory().unwrap();
+    let acc_a = test_account("019b3500-0000-7000-8000-000000003301", "A", "RUB", 100_000);
+    let acc_b = test_account("019b3500-0000-7000-8000-000000003302", "B", "USD", 10_000);
+    store.upsert_account(&acc_a).unwrap();
+    store.upsert_account(&acc_b).unwrap();
+
+    let group = "019b3500-0000-7000-8000-000000003303".to_string();
+    let mut out1 = transfer_leg(
+        "019b3500-0000-7000-8000-000000003304",
+        &acc_a.id,
+        &group,
+        TransactionType::TransferOut,
+        95_000,
+    );
+    let mut in1 = transfer_leg(
+        "019b3500-0000-7000-8000-000000003305",
+        &acc_b.id,
+        &group,
+        TransactionType::TransferIn,
+        1_000,
+    );
+    out1.status = TransactionStatus::Confirmed;
+    in1.status = TransactionStatus::Confirmed;
+    store.create_transfer(&out1, &in1).unwrap();
+
+    // Second create_transfer with the SAME transfer_group_id and fresh leg IDs must fail
+    // with `invalid_transfer` and leave account balances completely unchanged.
+    let mut out2 = transfer_leg(
+        "019b3500-0000-7000-8000-000000003306",
+        &acc_a.id,
+        &group,
+        TransactionType::TransferOut,
+        95_000,
+    );
+    let mut in2 = transfer_leg(
+        "019b3500-0000-7000-8000-000000003307",
+        &acc_b.id,
+        &group,
+        TransactionType::TransferIn,
+        1_000,
+    );
+    out2.status = TransactionStatus::Confirmed;
+    in2.status = TransactionStatus::Confirmed;
+    let err = store.create_transfer(&out2, &in2).unwrap_err();
+    assert_eq!(err.domain_code(), Some("invalid_transfer"));
+
+    // Duplicate leg ID with a different group ID must also be rejected.
+    let mut out3 = transfer_leg(
+        &out1.id,
+        &acc_a.id,
+        "019b3500-0000-7000-8000-000000003308",
+        TransactionType::TransferOut,
+        5_000,
+    );
+    let mut in3 = transfer_leg(
+        "019b3500-0000-7000-8000-000000003309",
+        &acc_b.id,
+        "019b3500-0000-7000-8000-000000003308",
+        TransactionType::TransferIn,
+        50,
+    );
+    out3.status = TransactionStatus::Confirmed;
+    in3.status = TransactionStatus::Confirmed;
+    let dup_leg_err = store.create_transfer(&out3, &in3).unwrap_err();
+    assert_eq!(dup_leg_err.domain_code(), Some("invalid_transfer"));
+
+    let balances = store.account_balances(true).unwrap();
+    let bal_a = balances.iter().find(|b| b.account.id == acc_a.id).unwrap();
+    let bal_b = balances.iter().find(|b| b.account.id == acc_b.id).unwrap();
+    assert_eq!(bal_a.confirmed_balance_minor, 5_000);
+    assert_eq!(bal_b.confirmed_balance_minor, 11_000);
 }

@@ -281,6 +281,12 @@ impl Category {
     }
 
     pub fn validate_against_parent(&self, parent: &Category) -> Result<(), DomainError> {
+        // Soft-deleted tombstones retain parent_id != id, FK existence, and acyclicity,
+        // but skip active-tree depth and kind checks so syncing or restoring snapshots
+        // after a root category was narrowed or reparented never fails (D-016).
+        if self.deleted_at.is_some() {
+            return Ok(());
+        }
         if parent.parent_id.is_some() {
             return Err(DomainError::new(
                 "category_depth_exceeded",

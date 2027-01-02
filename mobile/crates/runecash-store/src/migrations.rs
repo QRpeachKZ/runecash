@@ -1,6 +1,73 @@
 use rusqlite::Connection;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 2;
+pub const CURRENT_SCHEMA_VERSION: i32 = 3;
+
+const MIGRATION_0003_CATEGORY_TOMBSTONE_ALIGNMENT: &str = r#"
+DROP TRIGGER IF EXISTS trg_categories_insert_depth;
+DROP TRIGGER IF EXISTS trg_categories_update_depth;
+
+CREATE TRIGGER trg_categories_insert_depth
+BEFORE INSERT ON categories
+WHEN NEW.parent_id IS NOT NULL
+BEGIN
+    SELECT CASE
+        WHEN NEW.deleted_at IS NULL
+         AND (SELECT parent_id FROM categories WHERE id = NEW.parent_id) IS NOT NULL
+        THEN RAISE(ABORT, 'category_depth_exceeded')
+    END;
+    SELECT CASE
+        WHEN NEW.deleted_at IS NULL
+         AND (SELECT kind FROM categories WHERE id = NEW.parent_id) = 'expense'
+         AND NEW.kind <> 'expense'
+        THEN RAISE(ABORT, 'category_kind_mismatch')
+        WHEN NEW.deleted_at IS NULL
+         AND (SELECT kind FROM categories WHERE id = NEW.parent_id) = 'income'
+         AND NEW.kind <> 'income'
+        THEN RAISE(ABORT, 'category_kind_mismatch')
+    END;
+END;
+
+CREATE TRIGGER trg_categories_update_depth
+BEFORE UPDATE ON categories
+WHEN NEW.parent_id IS NOT NULL
+BEGIN
+    SELECT CASE
+        WHEN EXISTS (
+            WITH RECURSIVE ancestors(id) AS (
+                SELECT NEW.parent_id
+                UNION
+                SELECT c.parent_id
+                FROM categories c
+                JOIN ancestors a ON c.id = a.id
+                WHERE c.parent_id IS NOT NULL
+            )
+            SELECT 1 FROM ancestors WHERE id = NEW.id
+        )
+        THEN RAISE(ABORT, 'category_self_parent')
+    END;
+    SELECT CASE
+        WHEN NEW.deleted_at IS NULL
+         AND (SELECT parent_id FROM categories WHERE id = NEW.parent_id) IS NOT NULL
+        THEN RAISE(ABORT, 'category_depth_exceeded')
+    END;
+    SELECT CASE
+        WHEN EXISTS (
+            SELECT 1 FROM categories WHERE parent_id = NEW.id AND deleted_at IS NULL
+        )
+        THEN RAISE(ABORT, 'category_has_active_children')
+    END;
+    SELECT CASE
+        WHEN NEW.deleted_at IS NULL
+         AND (SELECT kind FROM categories WHERE id = NEW.parent_id) = 'expense'
+         AND NEW.kind <> 'expense'
+        THEN RAISE(ABORT, 'category_kind_mismatch')
+        WHEN NEW.deleted_at IS NULL
+         AND (SELECT kind FROM categories WHERE id = NEW.parent_id) = 'income'
+         AND NEW.kind <> 'income'
+        THEN RAISE(ABORT, 'category_kind_mismatch')
+    END;
+END;
+"#;
 
 const MIGRATION_0002_SYNC_REPAIR_AND_ROOT_KIND: &str = r#"
 ALTER TABLE sync_state ADD COLUMN repair_pull_from_seq INTEGER;
@@ -177,6 +244,12 @@ pub fn apply_migrations(
     if user_version < 2 {
         let tx = conn.transaction()?;
         tx.execute_batch(MIGRATION_0002_SYNC_REPAIR_AND_ROOT_KIND)?;
+        tx.pragma_update(None, "user_version", 2i32)?;
+        tx.commit()?;
+    }
+    if user_version < 3 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(MIGRATION_0003_CATEGORY_TOMBSTONE_ALIGNMENT)?;
         tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
         tx.commit()?;
     }

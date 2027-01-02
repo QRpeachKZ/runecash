@@ -512,38 +512,135 @@ def apply_push_batch(
     indexed = list(enumerate(items))
     indexed.sort(key=lambda pair: _topo_tier(pair[1]))
 
-    # Topologically order category items so parents precede children (including historical
-    # tombstones referencing a former root that moved to Level 2).
+    # Order category items for safe multi-category transitions within one batch:
+    # 1. Brand-new root categories (establish FKs for any child/reparent in the batch)
+    # 2. Existing categories being soft-deleted whose target parent already exists
+    #    (children before roots, clearing active children before parent narrowing/reparenting)
+    # 3. Existing children promoted to root (clears active children before former parent moves)
+    # 4. Remaining categories topologically (parents before children; within a wave, existing
+    #    children moving away before existing roots demoting to Level 2)
     cat_entries = [
         p for p in indexed if isinstance(p[1], dict) and p[1].get("entity_type") == "category"
     ]
+    existing_cat_parents: dict[str, str | None] = {}
     if len(cat_entries) > 1:
         cat_ids: set[str] = set()
+        probe_ids: set[str] = set()
         for _, it in cat_entries:
             ent = it.get("entity")
-            if isinstance(ent, dict) and isinstance(ent.get("id"), str):
-                cat_ids.add(ent["id"])
-        ordered_cats: list[tuple[int, Any]] = []
-        placed_cats: set[str] = set()
-        remaining_cats = list(cat_entries)
+            if isinstance(ent, dict):
+                cid = ent.get("id")
+                pid = ent.get("parent_id")
+                if isinstance(cid, str):
+                    cat_ids.add(cid)
+                    if UUIDV7_RE.fullmatch(cid):
+                        probe_ids.add(cid)
+                if isinstance(pid, str) and UUIDV7_RE.fullmatch(pid):
+                    probe_ids.add(pid)
+        if probe_ids:
+            for row in conn.execute(
+                "SELECT id, parent_id FROM categories WHERE id = ANY(%s::UUID[])",
+                (list(probe_ids),),
+            ).fetchall():
+                existing_cat_parents[str(row["id"])] = (
+                    str(row["parent_id"]) if row["parent_id"] is not None else None
+                )
+
+        new_roots: list[tuple[int, Any]] = []
+        new_root_ids: set[str] = set()
+        for pair in cat_entries:
+            ent = pair[1].get("entity")
+            cid = ent.get("id") if isinstance(ent, dict) else None
+            pid = ent.get("parent_id") if isinstance(ent, dict) else None
+            if isinstance(cid, str) and cid not in existing_cat_parents and pid is None:
+                new_roots.append(pair)
+                new_root_ids.add(cid)
+
+        existing_tombstones: list[tuple[int, Any]] = []
+        promoted_roots: list[tuple[int, Any]] = []
+        other_cats: list[tuple[int, Any]] = []
+        placed_early_idx: set[int] = {idx for idx, _ in new_roots}
+        for pair in cat_entries:
+            orig_idx, it = pair
+            if orig_idx in placed_early_idx:
+                continue
+            ent = it.get("entity")
+            cid = ent.get("id") if isinstance(ent, dict) else None
+            pid = ent.get("parent_id") if isinstance(ent, dict) else None
+            deleted_at = ent.get("deleted_at") if isinstance(ent, dict) else None
+            if (
+                isinstance(cid, str)
+                and cid in existing_cat_parents
+                and deleted_at is not None
+                and (
+                    pid is None
+                    or (isinstance(pid, str) and (pid in existing_cat_parents or pid in new_root_ids))
+                )
+            ):
+                existing_tombstones.append(pair)
+            elif (
+                isinstance(cid, str)
+                and cid in existing_cat_parents
+                and existing_cat_parents[cid] is not None
+                and pid is None
+            ):
+                promoted_roots.append(pair)
+            else:
+                other_cats.append(pair)
+
+        existing_tombstones.sort(
+            key=lambda pair: (
+                0
+                if isinstance(pair[1].get("entity"), dict)
+                and isinstance(pair[1]["entity"].get("id"), str)
+                and existing_cat_parents.get(pair[1]["entity"]["id"]) is not None
+                else 1
+            )
+        )
+
+        ordered_cats: list[tuple[int, Any]] = [
+            *new_roots,
+            *existing_tombstones,
+            *promoted_roots,
+        ]
+        placed_cats: set[str] = {
+            pair[1]["entity"]["id"]
+            for pair in ordered_cats
+            if isinstance(pair[1].get("entity"), dict)
+            and isinstance(pair[1]["entity"].get("id"), str)
+        }
+        remaining_cats = list(other_cats)
         while remaining_cats:
+            wave: list[tuple[int, Any]] = []
             next_rem: list[tuple[int, Any]] = []
-            progressed = False
             for pair in remaining_cats:
                 ent = pair[1].get("entity")
-                cid = ent.get("id") if isinstance(ent, dict) else None
                 pid = ent.get("parent_id") if isinstance(ent, dict) else None
                 if not isinstance(pid, str) or pid not in cat_ids or pid in placed_cats:
-                    ordered_cats.append(pair)
-                    if isinstance(cid, str):
-                        placed_cats.add(cid)
-                    progressed = True
+                    wave.append(pair)
                 else:
                     next_rem.append(pair)
-            if not progressed:
+            if not wave:
                 ordered_cats.extend(next_rem)
                 break
+            wave.sort(
+                key=lambda pair: (
+                    1
+                    if isinstance(pair[1].get("entity"), dict)
+                    and isinstance(pair[1]["entity"].get("id"), str)
+                    and pair[1]["entity"]["id"] in existing_cat_parents
+                    and existing_cat_parents[pair[1]["entity"]["id"]] is None
+                    else 0
+                )
+            )
+            for pair in wave:
+                ordered_cats.append(pair)
+                ent = pair[1].get("entity")
+                cid = ent.get("id") if isinstance(ent, dict) else None
+                if isinstance(cid, str):
+                    placed_cats.add(cid)
             remaining_cats = next_rem
+        cat_entries = ordered_cats
         cat_iter = iter(ordered_cats)
         indexed = [
             next(cat_iter)
@@ -612,7 +709,136 @@ def apply_push_batch(
             for idx_i, _ in legs:
                 valid_multi_leg_groups[idx_i] = (tg_id, legs)
 
+    retryable_cat_reasons = ("category_kind_mismatch", "category_has_active_children")
+    categories_retry_done = False
+
+    def _retry_coordinated_categories() -> None:
+        nonlocal categories_retry_done
+        if categories_retry_done:
+            return
+        categories_retry_done = True
+        if len(cat_entries) < 2:
+            return
+
+        # Phase A: individual per-item progress loop. Whenever an earlier category applied
+        # (including during pass 1), retry each remaining category_kind_mismatch /
+        # category_has_active_children candidate in its own savepoint until a pass makes no
+        # progress. This resolves one-way dependencies (e.g. root both->expense + child
+        # income->expense, or reparented child + demoted root) even if only one item remains.
+        progress = any(
+            results[c_idx] is not None and results[c_idx]["status"] == "applied"
+            for c_idx, _ in cat_entries
+        )
+        while progress:
+            progress = False
+            pending = [
+                (c_idx, c_item)
+                for c_idx, c_item in cat_entries
+                if results[c_idx] is not None
+                and results[c_idx]["status"] == "rejected"
+                and results[c_idx]["reason_code"] in retryable_cat_reasons
+            ]
+            if not pending:
+                break
+            for c_idx, c_item in pending:
+                try:
+                    with conn.transaction():
+                        res = apply_single_entity(
+                            conn,
+                            entity_type="category",
+                            raw_entity=c_item.get("entity"),
+                            actor=actor,
+                            metadata_extra={"device_id": device_id},
+                        )
+                    results[c_idx] = res
+                    if res["status"] == "applied":
+                        progress = True
+                except (ApiError, PgError):
+                    pass
+
+        # Phase B: per-component deferred-trigger retry for mutual cycles/flips (e.g. root +
+        # active child both switching expense -> income). Partition remaining candidates by
+        # undirected connected components over incoming and existing DB parent links so an
+        # unrelated invalid category never rolls back a valid coordinated pair.
+        remaining = [
+            (c_idx, c_item)
+            for c_idx, c_item in cat_entries
+            if results[c_idx] is not None
+            and results[c_idx]["status"] == "rejected"
+            and results[c_idx]["reason_code"] in retryable_cat_reasons
+        ]
+        if len(remaining) < 2:
+            return
+
+        uf_parent: dict[str, str] = {}
+
+        def _uf_find(node: str) -> str:
+            root = node
+            while uf_parent.get(root, root) != root:
+                root = uf_parent[root]
+            cur = node
+            while uf_parent.get(cur, cur) != root:
+                nxt = uf_parent[cur]
+                uf_parent[cur] = root
+                cur = nxt
+            return root
+
+        def _uf_union(a: str, b: str) -> None:
+            ra, rb = _uf_find(a), _uf_find(b)
+            if ra != rb:
+                uf_parent[rb] = ra
+
+        for _, c_item in remaining:
+            ent = c_item.get("entity")
+            if not isinstance(ent, dict):
+                continue
+            cid = ent.get("id")
+            if not isinstance(cid, str):
+                continue
+            uf_parent.setdefault(cid, cid)
+            inc_pid = ent.get("parent_id")
+            if isinstance(inc_pid, str):
+                uf_parent.setdefault(inc_pid, inc_pid)
+                _uf_union(cid, inc_pid)
+            old_pid = existing_cat_parents.get(cid)
+            if isinstance(old_pid, str):
+                uf_parent.setdefault(old_pid, old_pid)
+                _uf_union(cid, old_pid)
+
+        components: dict[str, list[tuple[int, Any]]] = {}
+        for pair in remaining:
+            ent = pair[1].get("entity")
+            cid = ent.get("id") if isinstance(ent, dict) else None
+            if not isinstance(cid, str):
+                continue
+            components.setdefault(_uf_find(cid), []).append(pair)
+
+        for comp in components.values():
+            if len(comp) < 2:
+                continue
+            retry_outcomes: dict[int, dict[str, Any]] = {}
+            try:
+                with conn.transaction():
+                    conn.execute("SET CONSTRAINTS trg_categories_invariants DEFERRED")
+                    for c_idx, c_item in comp:
+                        retry_outcomes[c_idx] = apply_single_entity(
+                            conn,
+                            entity_type="category",
+                            raw_entity=c_item.get("entity"),
+                            actor=actor,
+                            metadata_extra={"device_id": device_id},
+                            defer_category_db_check=True,
+                        )
+                    conn.execute("SET CONSTRAINTS trg_categories_invariants IMMEDIATE")
+                for c_idx, c_res in retry_outcomes.items():
+                    results[c_idx] = c_res
+            except (ApiError, PgError):
+                # Component is still invalid; keep original per-item rejected results.
+                pass
+
     for orig_idx, item in indexed:
+        if not categories_retry_done and _topo_tier(item) >= 3:
+            _retry_coordinated_categories()
         if results[orig_idx] is not None:
             continue
 
@@ -753,6 +979,9 @@ def apply_push_batch(
                 "reason_code": translated.code if translated else "invalid_field",
                 "message": translated.message if translated else str(exc),
             }
+
+    if not categories_retry_done:
+        _retry_coordinated_categories()
 
     return [r for r in results if r is not None]
 

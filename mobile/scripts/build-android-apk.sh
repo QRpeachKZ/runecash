@@ -4,11 +4,33 @@ set -euo pipefail
 [ -r /etc/profile.d/runecash-toolchain.sh ] && . /etc/profile.d/runecash-toolchain.sh
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-3}"
 
+BUILD_MODE="debug"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --release)
+      BUILD_MODE="release"
+      shift
+      ;;
+    --debug)
+      BUILD_MODE="debug"
+      shift
+      ;;
+    -h|--help)
+      echo "Usage: build-android-apk.sh [--debug | --release]"
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1 (expected --debug or --release)" >&2
+      exit 2
+      ;;
+  esac
+done
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MOBILE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 APP_DIR="$MOBILE_DIR/crates/runecash-app"
 DIST_DIR="$MOBILE_DIR/dist"
-OUT_APK="$DIST_DIR/runecash-debug.apk"
+OUT_APK="$DIST_DIR/runecash-${BUILD_MODE}.apk"
 BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/runecash-apk.XXXXXX")"
 mkdir -p "$DIST_DIR"
 trap 'rm -rf "$BUILD_DIR"' EXIT
@@ -25,10 +47,15 @@ export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
 
 # 1. Cross-compile native library (arm64-v8a / API 26)
-cargo build --manifest-path "$MOBILE_DIR/Cargo.toml" \
-  --lib --target aarch64-linux-android -p runecash-app
-
-SO_SRC="$MOBILE_DIR/target/aarch64-linux-android/debug/librunecash_app.so"
+if [ "$BUILD_MODE" = "release" ]; then
+  cargo build --manifest-path "$MOBILE_DIR/Cargo.toml" \
+    --release --lib --target aarch64-linux-android -p runecash-app
+  SO_SRC="$MOBILE_DIR/target/aarch64-linux-android/release/librunecash_app.so"
+else
+  cargo build --manifest-path "$MOBILE_DIR/Cargo.toml" \
+    --lib --target aarch64-linux-android -p runecash-app
+  SO_SRC="$MOBILE_DIR/target/aarch64-linux-android/debug/librunecash_app.so"
+fi
 [ -f "$SO_SRC" ] || { echo "Missing compiled .so: $SO_SRC" >&2; exit 1; }
 
 # 2. Locate Rune's Kotlin host sources from Cargo git checkout
@@ -50,16 +77,27 @@ mkdir -p "$BUILD_DIR/dex" "$BUILD_DIR/stage/lib/arm64-v8a"
   -d "$BUILD_DIR/classes.jar" \
   "$RUNE_KT_DIR"/*.kt
 
-"$BUILD_TOOLS/d8" \
-  --lib "$ANDROID_JAR" \
-  --min-api 26 \
-  --output "$BUILD_DIR/dex" \
-  "$BUILD_DIR/classes.jar" \
-  "$KOTLIN_HOME/lib/kotlin-stdlib.jar"
+D8_ARGS=(
+  --lib "$ANDROID_JAR"
+  --min-api 26
+  --output "$BUILD_DIR/dex"
+)
+if [ "$BUILD_MODE" = "release" ]; then
+  D8_ARGS=(--release "${D8_ARGS[@]}")
+fi
+"$BUILD_TOOLS/d8" "${D8_ARGS[@]}" "$BUILD_DIR/classes.jar" "$KOTLIN_HOME/lib/kotlin-stdlib.jar"
 
-# 5. Strip debug symbols from staged .so (leaving host target/ .so untouched for symbolication)
+# 5. Strip staged .so.
+# Note: --release already strips .symtab via [profile.release] (`strip = "symbols"` in
+# mobile/Cargo.toml) while preserving dynamic exports like `JNI_OnLoad` in .dynsym;
+# `llvm-strip --strip-unneeded` ensures no extra non-dynamic symbols remain on the staged copy.
+# --debug keeps target/ unstripped for host symbolication and strips debug sections from the staged copy.
 cp "$SO_SRC" "$BUILD_DIR/stage/lib/arm64-v8a/librunecash_app.so"
-"$NDK_BIN/llvm-strip" --strip-debug "$BUILD_DIR/stage/lib/arm64-v8a/librunecash_app.so"
+if [ "$BUILD_MODE" = "release" ]; then
+  "$NDK_BIN/llvm-strip" --strip-unneeded "$BUILD_DIR/stage/lib/arm64-v8a/librunecash_app.so"
+else
+  "$NDK_BIN/llvm-strip" --strip-debug "$BUILD_DIR/stage/lib/arm64-v8a/librunecash_app.so"
+fi
 
 # 6. Pack classes*.dex and uncompressed 16 KiB-alignable native .so into unaligned.apk
 cp "$BUILD_DIR"/dex/classes*.dex "$BUILD_DIR/stage/"
@@ -83,24 +121,35 @@ PY
 ALIGNED="$BUILD_DIR/aligned.apk"
 "$BUILD_TOOLS/zipalign" -f -P 16 4 "$UNALIGNED" "$ALIGNED"
 
-# 8. Generate debug keystore and sign + verify APK
-KEYSTORE="$BUILD_DIR/debug.keystore"
-keytool -genkeypair -noprompt \
-  -keystore "$KEYSTORE" \
-  -storepass android \
-  -keypass android \
-  -alias runecashdebug \
-  -keyalg RSA \
-  -keysize 2048 \
-  -validity 10000 \
-  -dname "CN=RuneCash Debug, OU=Mobile, O=RuneCash, L=Local, ST=Local, C=US" \
-  >/dev/null 2>&1
+# 8. Sign + verify APK (uses RUNECASH_KEYSTORE when provided, else ephemeral self-signed keystore).
+# Passwords are passed strictly via environment variables (env:KS_PASS / env:KEY_PASS), never argv.
+if [ -n "${RUNECASH_KEYSTORE:-}" ]; then
+  KEYSTORE="$RUNECASH_KEYSTORE"
+  export KS_PASS="${RUNECASH_KEYSTORE_PASS:?RUNECASH_KEYSTORE_PASS is required when RUNECASH_KEYSTORE is set}"
+  export KEY_PASS="${RUNECASH_KEY_PASS:-$KS_PASS}"
+  KEY_ALIAS="${RUNECASH_KEY_ALIAS:-runecash}"
+else
+  KEYSTORE="$BUILD_DIR/runecash-${BUILD_MODE}.keystore"
+  export KS_PASS="android"
+  export KEY_PASS="android"
+  KEY_ALIAS="runecash${BUILD_MODE}"
+  keytool -genkeypair -noprompt \
+    -keystore "$KEYSTORE" \
+    -storepass:env KS_PASS \
+    -keypass:env KEY_PASS \
+    -alias "$KEY_ALIAS" \
+    -keyalg RSA \
+    -keysize 2048 \
+    -validity 10000 \
+    -dname "CN=RuneCash ${BUILD_MODE}, OU=Mobile, O=RuneCash, L=Local, ST=Local, C=US" \
+    >/dev/null 2>&1
+fi
 
 "$BUILD_TOOLS/apksigner" sign \
   --ks "$KEYSTORE" \
-  --ks-pass pass:android \
-  --key-pass pass:android \
-  --ks-key-alias runecashdebug \
+  --ks-pass env:KS_PASS \
+  --key-pass env:KEY_PASS \
+  --ks-key-alias "$KEY_ALIAS" \
   --out "$OUT_APK" \
   "$ALIGNED"
 
@@ -108,4 +157,4 @@ keytool -genkeypair -noprompt \
 "$BUILD_TOOLS/apksigner" verify --verbose "$OUT_APK" > "$BUILD_DIR/verify.txt"
 
 SIZE_BYTES="$(wc -c < "$OUT_APK")"
-printf 'PASS android-apk %s (%s bytes)\n' "$OUT_APK" "$SIZE_BYTES"
+printf 'PASS android-apk (%s) %s (%s bytes)\n' "$BUILD_MODE" "$OUT_APK" "$SIZE_BYTES"

@@ -127,6 +127,74 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             store.upsert_transaction(&tx)?;
             println!("{}", serde_json::to_string_pretty(&tx)?);
         }
+        "create-transfer" => {
+            let from_account =
+                flag(cmd_args, "--from-account")?.ok_or("--from-account is required")?;
+            let to_account = flag(cmd_args, "--to-account")?.ok_or("--to-account is required")?;
+            let from_amount_minor: i64 = flag(cmd_args, "--from-amount-minor")?
+                .ok_or("--from-amount-minor is required")?
+                .parse()?;
+            let to_amount_minor: i64 = match flag(cmd_args, "--to-amount-minor")? {
+                Some(v) => v.parse()?,
+                None => from_amount_minor,
+            };
+            let note = flag(cmd_args, "--note")?;
+            let tags: Vec<String> = flag(cmd_args, "--tags")?
+                .map(|s| {
+                    s.split(',')
+                        .map(|t| t.trim().to_string())
+                        .filter(|t| !t.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let status_s = flag(cmd_args, "--status")?.unwrap_or_else(|| "confirmed".to_string());
+            let status = TransactionStatus::parse(&status_s)?;
+            let origin = flag(cmd_args, "--origin")?.unwrap_or_else(|| "mobile".to_string());
+            let now = now_utc_rfc3339_ms();
+            let occurred_at = flag(cmd_args, "--occurred-at")?.unwrap_or_else(|| now.clone());
+            let updated_at = flag(cmd_args, "--updated-at")?.unwrap_or_else(|| now.clone());
+            let group_id = flag(cmd_args, "--group-id")?.unwrap_or_else(new_uuidv7);
+            let out_id = flag(cmd_args, "--out-id")?.unwrap_or_else(new_uuidv7);
+            let in_id = flag(cmd_args, "--in-id")?.unwrap_or_else(new_uuidv7);
+
+            let out_leg = Transaction {
+                id: out_id,
+                account_id: from_account,
+                category_id: None,
+                tx_type: TransactionType::TransferOut,
+                amount_minor: from_amount_minor,
+                occurred_at: occurred_at.clone(),
+                note: note.clone(),
+                tags: tags.clone(),
+                transfer_group_id: Some(group_id.clone()),
+                status,
+                origin: origin.clone(),
+                updated_at: updated_at.clone(),
+                deleted_at: None,
+            };
+            let in_leg = Transaction {
+                id: in_id,
+                account_id: to_account,
+                category_id: None,
+                tx_type: TransactionType::TransferIn,
+                amount_minor: to_amount_minor,
+                occurred_at,
+                note,
+                tags,
+                transfer_group_id: Some(group_id.clone()),
+                status,
+                origin,
+                updated_at,
+                deleted_at: None,
+            };
+            store.create_transfer(&out_leg, &in_leg)?;
+            let out = serde_json::json!({
+                "transfer_group_id": group_id,
+                "transfer_out": out_leg,
+                "transfer_in": in_leg,
+            });
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
         "update-tx" => {
             let id = flag(cmd_args, "--id")?.ok_or("--id is required")?;
             let mut tx = store
@@ -206,6 +274,6 @@ fn flag(args: &[String], name: &str) -> Result<Option<String>, String> {
 
 fn print_usage() {
     eprintln!(
-        "Usage: runecash-sync-cli --db <path> <init-db|seed|import-snapshot|export-snapshot|create-tx|update-tx|sync-now|balances|reports> [args]"
+        "Usage: runecash-sync-cli --db <path> <init-db|seed|import-snapshot|export-snapshot|create-tx|create-transfer|update-tx|sync-now|balances|reports> [args]"
     );
 }
