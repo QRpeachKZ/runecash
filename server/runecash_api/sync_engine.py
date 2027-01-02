@@ -522,6 +522,7 @@ def apply_push_batch(
     cat_entries = [
         p for p in indexed if isinstance(p[1], dict) and p[1].get("entity_type") == "category"
     ]
+    existing_cat_parents: dict[str, str | None] = {}
     if len(cat_entries) > 1:
         cat_ids: set[str] = set()
         probe_ids: set[str] = set()
@@ -536,8 +537,6 @@ def apply_push_batch(
                         probe_ids.add(cid)
                 if isinstance(pid, str) and UUIDV7_RE.fullmatch(pid):
                     probe_ids.add(pid)
-
-        existing_cat_parents: dict[str, str | None] = {}
         if probe_ids:
             for row in conn.execute(
                 "SELECT id, parent_id FROM categories WHERE id = ANY(%s::UUID[])",
@@ -593,7 +592,8 @@ def apply_push_batch(
             key=lambda pair: (
                 0
                 if isinstance(pair[1].get("entity"), dict)
-                and pair[1]["entity"].get("parent_id") is not None
+                and isinstance(pair[1]["entity"].get("id"), str)
+                and existing_cat_parents.get(pair[1]["entity"]["id"]) is not None
                 else 1
             )
         )
@@ -640,6 +640,7 @@ def apply_push_batch(
                 if isinstance(cid, str):
                     placed_cats.add(cid)
             remaining_cats = next_rem
+        cat_entries = ordered_cats
         cat_iter = iter(ordered_cats)
         indexed = [
             next(cat_iter)
@@ -708,7 +709,136 @@ def apply_push_batch(
             for idx_i, _ in legs:
                 valid_multi_leg_groups[idx_i] = (tg_id, legs)
 
+    retryable_cat_reasons = ("category_kind_mismatch", "category_has_active_children")
+    categories_retry_done = False
+
+    def _retry_coordinated_categories() -> None:
+        nonlocal categories_retry_done
+        if categories_retry_done:
+            return
+        categories_retry_done = True
+        if len(cat_entries) < 2:
+            return
+
+        # Phase A: individual per-item progress loop. Whenever an earlier category applied
+        # (including during pass 1), retry each remaining category_kind_mismatch /
+        # category_has_active_children candidate in its own savepoint until a pass makes no
+        # progress. This resolves one-way dependencies (e.g. root both->expense + child
+        # income->expense, or reparented child + demoted root) even if only one item remains.
+        progress = any(
+            results[c_idx] is not None and results[c_idx]["status"] == "applied"
+            for c_idx, _ in cat_entries
+        )
+        while progress:
+            progress = False
+            pending = [
+                (c_idx, c_item)
+                for c_idx, c_item in cat_entries
+                if results[c_idx] is not None
+                and results[c_idx]["status"] == "rejected"
+                and results[c_idx]["reason_code"] in retryable_cat_reasons
+            ]
+            if not pending:
+                break
+            for c_idx, c_item in pending:
+                try:
+                    with conn.transaction():
+                        res = apply_single_entity(
+                            conn,
+                            entity_type="category",
+                            raw_entity=c_item.get("entity"),
+                            actor=actor,
+                            metadata_extra={"device_id": device_id},
+                        )
+                    results[c_idx] = res
+                    if res["status"] == "applied":
+                        progress = True
+                except (ApiError, PgError):
+                    pass
+
+        # Phase B: per-component deferred-trigger retry for mutual cycles/flips (e.g. root +
+        # active child both switching expense -> income). Partition remaining candidates by
+        # undirected connected components over incoming and existing DB parent links so an
+        # unrelated invalid category never rolls back a valid coordinated pair.
+        remaining = [
+            (c_idx, c_item)
+            for c_idx, c_item in cat_entries
+            if results[c_idx] is not None
+            and results[c_idx]["status"] == "rejected"
+            and results[c_idx]["reason_code"] in retryable_cat_reasons
+        ]
+        if len(remaining) < 2:
+            return
+
+        uf_parent: dict[str, str] = {}
+
+        def _uf_find(node: str) -> str:
+            root = node
+            while uf_parent.get(root, root) != root:
+                root = uf_parent[root]
+            cur = node
+            while uf_parent.get(cur, cur) != root:
+                nxt = uf_parent[cur]
+                uf_parent[cur] = root
+                cur = nxt
+            return root
+
+        def _uf_union(a: str, b: str) -> None:
+            ra, rb = _uf_find(a), _uf_find(b)
+            if ra != rb:
+                uf_parent[rb] = ra
+
+        for _, c_item in remaining:
+            ent = c_item.get("entity")
+            if not isinstance(ent, dict):
+                continue
+            cid = ent.get("id")
+            if not isinstance(cid, str):
+                continue
+            uf_parent.setdefault(cid, cid)
+            inc_pid = ent.get("parent_id")
+            if isinstance(inc_pid, str):
+                uf_parent.setdefault(inc_pid, inc_pid)
+                _uf_union(cid, inc_pid)
+            old_pid = existing_cat_parents.get(cid)
+            if isinstance(old_pid, str):
+                uf_parent.setdefault(old_pid, old_pid)
+                _uf_union(cid, old_pid)
+
+        components: dict[str, list[tuple[int, Any]]] = {}
+        for pair in remaining:
+            ent = pair[1].get("entity")
+            cid = ent.get("id") if isinstance(ent, dict) else None
+            if not isinstance(cid, str):
+                continue
+            components.setdefault(_uf_find(cid), []).append(pair)
+
+        for comp in components.values():
+            if len(comp) < 2:
+                continue
+            retry_outcomes: dict[int, dict[str, Any]] = {}
+            try:
+                with conn.transaction():
+                    conn.execute("SET CONSTRAINTS trg_categories_invariants DEFERRED")
+                    for c_idx, c_item in comp:
+                        retry_outcomes[c_idx] = apply_single_entity(
+                            conn,
+                            entity_type="category",
+                            raw_entity=c_item.get("entity"),
+                            actor=actor,
+                            metadata_extra={"device_id": device_id},
+                            defer_category_db_check=True,
+                        )
+                    conn.execute("SET CONSTRAINTS trg_categories_invariants IMMEDIATE")
+                for c_idx, c_res in retry_outcomes.items():
+                    results[c_idx] = c_res
+            except (ApiError, PgError):
+                # Component is still invalid; keep original per-item rejected results.
+                pass
+
     for orig_idx, item in indexed:
+        if not categories_retry_done and _topo_tier(item) >= 3:
+            _retry_coordinated_categories()
         if results[orig_idx] is not None:
             continue
 
@@ -850,39 +980,8 @@ def apply_push_batch(
                 "message": translated.message if translated else str(exc),
             }
 
-    # Handle coordinated active category kind changes (e.g., root + active child both
-    # switching expense -> income in one batch) by retrying only rejected category items
-    # inside a single deferred-trigger savepoint without affecting already-committed items.
-    deferred_cat_candidates = [
-        (orig_idx, item)
-        for orig_idx, item in indexed
-        if isinstance(item, dict)
-        and item.get("entity_type") == "category"
-        and results[orig_idx] is not None
-        and results[orig_idx]["status"] == "rejected"
-        and results[orig_idx]["reason_code"]
-        in ("category_kind_mismatch", "category_has_active_children")
-    ]
-    if len(deferred_cat_candidates) >= 2:
-        retry_outcomes: dict[int, dict[str, Any]] = {}
-        try:
-            with conn.transaction():
-                conn.execute("SET CONSTRAINTS trg_categories_invariants DEFERRED")
-                for c_idx, c_item in deferred_cat_candidates:
-                    retry_outcomes[c_idx] = apply_single_entity(
-                        conn,
-                        entity_type="category",
-                        raw_entity=c_item.get("entity"),
-                        actor=actor,
-                        metadata_extra={"device_id": device_id},
-                        defer_category_db_check=True,
-                    )
-                conn.execute("SET CONSTRAINTS trg_categories_invariants IMMEDIATE")
-            for c_idx, c_res in retry_outcomes.items():
-                results[c_idx] = c_res
-        except (ApiError, PgError):
-            # Coordinated group is still invalid; keep original per-item rejected results.
-            pass
+    if not categories_retry_done:
+        _retry_coordinated_categories()
 
     return [r for r in results if r is not None]
 

@@ -684,3 +684,178 @@ def test_concurrent_write_serialization_prevents_stale_lww_overwrite(
     assert pull.status_code == 200
     pulled_tx = next(c["entity"] for c in pull.json()["changes"] if c["entity"]["id"] == tx_id)
     assert pulled_tx["note"] == "Newer 10:20"
+
+
+def test_sync_push_cobatched_category_transitions_and_component_isolation(
+    proxy_client: httpx.Client,
+    api_client: httpx.Client,
+) -> None:
+    """Verify co-batched category transitions and per-component savepoint isolation in Push.
+
+    Covers:
+      1. Root `both -> expense` + active child `income -> expense` in one push batch (`[R, C]`).
+      2. Demoted + soft-deleted former root `R` + soft-deleted child `C` in one batch (`[R, C]`).
+      3. Valid coordinated active flip `(R1, C1)` (`expense -> income`) alongside an unrelated
+         invalid category `X` (`category_kind_mismatch`) in one batch: `(R1, C1)` apply while
+         only `X` is rejected.
+    """
+    hdrs = auth_headers("mobile_sync", device_id="cat-retry-phone")
+
+    # Case 1 IDs: root narrows both->expense while active child switches income->expense
+    r_narrow = "019b3500-0000-7000-8000-000000006001"
+    c_narrow = "019b3500-0000-7000-8000-000000006002"
+
+    # Case 2 IDs: former root demoted under dest_root + soft-deleted alongside soft-deleted child
+    dest_root = "019b3500-0000-7000-8000-000000006010"
+    r_demote = "019b3500-0000-7000-8000-000000006011"
+    c_demote = "019b3500-0000-7000-8000-000000006012"
+
+    # Case 3 IDs: valid coordinated flip (r_flip, c_flip) + unrelated invalid child under r_fixed
+    r_flip = "019b3500-0000-7000-8000-000000006020"
+    c_flip = "019b3500-0000-7000-8000-000000006021"
+    r_fixed = "019b3500-0000-7000-8000-000000006022"
+    c_invalid = "019b3500-0000-7000-8000-000000006023"
+
+    def _cat(
+        cid: str,
+        parent_id: str | None,
+        name: str,
+        kind: str,
+        updated_at: str,
+        deleted_at: str | None = None,
+    ) -> dict[str, object]:
+        return {
+            "id": cid,
+            "parent_id": parent_id,
+            "name": name,
+            "kind": kind,
+            "color": None,
+            "icon": None,
+            "updated_at": updated_at,
+            "deleted_at": deleted_at,
+        }
+
+    _seed_server_state(
+        proxy_client,
+        {
+            "categories": [
+                _cat(r_narrow, None, "Narrow Root", "both", "2026-12-19T08:00:00.000Z"),
+                _cat(c_narrow, r_narrow, "Narrow Child", "income", "2026-12-19T08:00:00.000Z"),
+                _cat(dest_root, None, "Dest Root", "expense", "2026-12-19T08:00:00.000Z"),
+                _cat(r_demote, None, "Demote Root", "both", "2026-12-19T08:00:00.000Z"),
+                _cat(c_demote, r_demote, "Demote Child", "income", "2026-12-19T08:00:00.000Z"),
+                _cat(r_flip, None, "Flip Root", "expense", "2026-12-19T08:00:00.000Z"),
+                _cat(c_flip, r_flip, "Flip Child", "expense", "2026-12-19T08:00:00.000Z"),
+                _cat(r_fixed, None, "Fixed Expense Root", "expense", "2026-12-19T08:00:00.000Z"),
+            ]
+        },
+    )
+
+    # 1. Root both -> expense + active child income -> expense in one batch [R, C]
+    resp1 = proxy_client.post(
+        "/api/v1/sync/push",
+        headers=hdrs,
+        json={
+            "protocol_version": 1,
+            "items": [
+                {
+                    "entity_type": "category",
+                    "entity": _cat(r_narrow, None, "Narrow Root", "expense", "2026-12-19T09:00:00.000Z"),
+                },
+                {
+                    "entity_type": "category",
+                    "entity": _cat(
+                        c_narrow, r_narrow, "Narrow Child", "expense", "2026-12-19T09:00:00.000Z"
+                    ),
+                },
+            ],
+        },
+    )
+    assert resp1.status_code == 200, resp1.text
+    res1 = resp1.json()["results"]
+    assert [r["status"] for r in res1] == ["applied", "applied"], res1
+
+    # 2. Demoted + soft-deleted former root R + soft-deleted child C in one batch [R, C]
+    resp2 = proxy_client.post(
+        "/api/v1/sync/push",
+        headers=hdrs,
+        json={
+            "protocol_version": 1,
+            "items": [
+                {
+                    "entity_type": "category",
+                    "entity": _cat(
+                        r_demote,
+                        dest_root,
+                        "Demote Root",
+                        "expense",
+                        "2026-12-19T09:10:00.000Z",
+                        deleted_at="2026-12-19T09:10:00.000Z",
+                    ),
+                },
+                {
+                    "entity_type": "category",
+                    "entity": _cat(
+                        c_demote,
+                        r_demote,
+                        "Demote Child",
+                        "income",
+                        "2026-12-19T09:09:00.000Z",
+                        deleted_at="2026-12-19T09:09:00.000Z",
+                    ),
+                },
+            ],
+        },
+    )
+    assert resp2.status_code == 200, resp2.text
+    res2 = resp2.json()["results"]
+    assert [r["status"] for r in res2] == ["applied", "applied"], res2
+
+    # 3. Valid coordinated pair (r_flip, c_flip) expense->income alongside unrelated invalid X
+    resp3 = proxy_client.post(
+        "/api/v1/sync/push",
+        headers=hdrs,
+        json={
+            "protocol_version": 1,
+            "items": [
+                {
+                    "entity_type": "category",
+                    "entity": _cat(r_flip, None, "Flip Root", "income", "2026-12-19T09:20:00.000Z"),
+                },
+                {
+                    "entity_type": "category",
+                    "entity": _cat(
+                        c_flip, r_flip, "Flip Child", "income", "2026-12-19T09:20:00.000Z"
+                    ),
+                },
+                {
+                    "entity_type": "category",
+                    "entity": _cat(
+                        c_invalid,
+                        r_fixed,
+                        "Invalid Income Child",
+                        "income",
+                        "2026-12-19T09:20:00.000Z",
+                    ),
+                },
+            ],
+        },
+    )
+    assert resp3.status_code == 200, resp3.text
+    res3 = resp3.json()["results"]
+    assert res3[0]["status"] == "applied", res3
+    assert res3[1]["status"] == "applied", res3
+    assert res3[2]["status"] == "rejected", res3
+    assert res3[2]["reason_code"] == "category_kind_mismatch", res3
+
+    # Verify committed server state matches expectations
+    cats = api_client.get("/api/v1/categories", headers=auth_headers("analyst_ro")).json()[
+        "categories"
+    ]
+    by_id = {c["id"]: c for c in cats}
+    assert by_id[r_narrow]["kind"] == "expense"
+    assert by_id[c_narrow]["kind"] == "expense"
+    assert r_demote not in by_id and c_demote not in by_id
+    assert by_id[r_flip]["kind"] == "income"
+    assert by_id[c_flip]["kind"] == "income"
+    assert c_invalid not in by_id
