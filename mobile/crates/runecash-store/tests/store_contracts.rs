@@ -1319,3 +1319,131 @@ fn store_pull_applies_coordinated_category_kind_change() {
     );
     assert_eq!(store.get_sync_state().unwrap().last_synced_seq, 2);
 }
+
+#[test]
+fn store_category_tombstone_allows_narrowed_or_reparented_root_and_rejects_cycles() {
+    let source = Store::open_in_memory().unwrap();
+    let root = test_category(
+        "019b3500-0000-7000-8000-000000003101",
+        None,
+        CategoryKind::Both,
+        "2026-12-19T08:00:00.000Z",
+    );
+    let other_root = test_category(
+        "019b3500-0000-7000-8000-000000003102",
+        None,
+        CategoryKind::Expense,
+        "2026-12-19T08:00:00.000Z",
+    );
+    let income_child = test_category(
+        "019b3500-0000-7000-8000-000000003103",
+        Some(root.id.clone()),
+        CategoryKind::Income,
+        "2026-12-19T08:01:00.000Z",
+    );
+    source.upsert_category(&root).unwrap();
+    source.upsert_category(&other_root).unwrap();
+    source.upsert_category(&income_child).unwrap();
+
+    // Soft-delete the income child, then narrow root kind from Both -> Expense.
+    let deleted_child = source
+        .soft_delete_category(&income_child.id, "2026-12-19T09:00:00.000Z".to_string())
+        .unwrap();
+    let mut narrowed_root = root.clone();
+    narrowed_root.kind = CategoryKind::Expense;
+    narrowed_root.updated_at = "2026-12-19T09:01:00.000Z".to_string();
+    source.upsert_category(&narrowed_root).unwrap();
+
+    // 1. Export with tombstones and import into a fresh SQLite DB.
+    let exported = source.export_snapshot_v1(true).unwrap();
+    let fresh_import = Store::open_in_memory().unwrap();
+    let import_stats = fresh_import.import_snapshot_v1(&exported).unwrap();
+    assert_eq!(import_stats.applied, 3);
+    assert_eq!(
+        fresh_import.get_category(&root.id).unwrap().unwrap().kind,
+        CategoryKind::Expense
+    );
+    assert!(
+        fresh_import
+            .get_category(&income_child.id)
+            .unwrap()
+            .unwrap()
+            .deleted_at
+            .is_some()
+    );
+
+    // 2. Apply the same narrowed root + soft-deleted incompatible child via apply_pulled_changes.
+    let fresh_pull = Store::open_in_memory().unwrap();
+    let pull_stats = fresh_pull
+        .apply_pulled_changes(
+            &[
+                SyncPullChange {
+                    server_seq: 1,
+                    payload: SyncEntityPayload::Category(narrowed_root.clone()),
+                },
+                SyncPullChange {
+                    server_seq: 2,
+                    payload: SyncEntityPayload::Category(deleted_child.clone()),
+                },
+            ],
+            2,
+        )
+        .unwrap();
+    assert_eq!(pull_stats.applied, 2);
+
+    // 3. Reparenting narrowed_root (now with only tombstone child) under other_root creates a
+    //    valid depth-3 tombstone chain that must also snapshot-roundtrip and pull cleanly.
+    let mut reparented_root = narrowed_root.clone();
+    reparented_root.parent_id = Some(other_root.id.clone());
+    reparented_root.updated_at = "2026-12-19T09:02:00.000Z".to_string();
+    source.upsert_category(&reparented_root).unwrap();
+
+    let exported_reparented = source.export_snapshot_v1(true).unwrap();
+    let fresh_reparented = Store::open_in_memory().unwrap();
+    fresh_reparented
+        .import_snapshot_v1(&exported_reparented)
+        .unwrap();
+    assert_eq!(
+        fresh_reparented
+            .get_category(&root.id)
+            .unwrap()
+            .unwrap()
+            .parent_id,
+        Some(other_root.id.clone())
+    );
+
+    // 4. Un-deleting the tombstone child re-enforces active-tree depth and kind invariants.
+    let mut undeleted_kind = deleted_child.clone();
+    undeleted_kind.deleted_at = None;
+    undeleted_kind.updated_at = "2026-12-19T09:05:00.000Z".to_string();
+    let kind_err = fresh_import.upsert_category(&undeleted_kind).unwrap_err();
+    assert_eq!(kind_err.domain_code(), Some("category_kind_mismatch"));
+
+    let mut undeleted_depth = deleted_child.clone();
+    undeleted_depth.kind = CategoryKind::Expense;
+    undeleted_depth.deleted_at = None;
+    undeleted_depth.updated_at = "2026-12-19T09:06:00.000Z".to_string();
+    let depth_err = fresh_reparented
+        .upsert_category(&undeleted_depth)
+        .unwrap_err();
+    assert_eq!(depth_err.domain_code(), Some("category_depth_exceeded"));
+
+    // 5. Cycles across tombstones are still rejected everywhere (store, snapshot, pull).
+    let mut cyclic_parent = other_root.clone();
+    cyclic_parent.parent_id = Some(income_child.id.clone());
+    cyclic_parent.deleted_at = Some("2026-12-19T09:10:00.000Z".to_string());
+    cyclic_parent.updated_at = "2026-12-19T09:10:00.000Z".to_string();
+    let cycle_err = source.upsert_category(&cyclic_parent).unwrap_err();
+    assert_eq!(cycle_err.domain_code(), Some("category_self_parent"));
+
+    let mut cyclic_snap = exported_reparented.clone();
+    for cat in &mut cyclic_snap.categories {
+        if cat.id == other_root.id {
+            cat.parent_id = Some(income_child.id.clone());
+            cat.deleted_at = Some("2026-12-19T09:10:00.000Z".to_string());
+            cat.updated_at = "2026-12-19T09:10:00.000Z".to_string();
+        }
+    }
+    let snap_cycle_err = cyclic_snap.validate().unwrap_err();
+    assert_eq!(snap_cycle_err.code, "category_self_parent");
+}

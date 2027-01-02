@@ -64,6 +64,7 @@ impl From<rusqlite::Error> for StoreError {
     fn from(err: rusqlite::Error) -> Self {
         if let rusqlite::Error::SqliteFailure(_, Some(ref msg)) = err {
             for code in [
+                "category_self_parent",
                 "category_depth_exceeded",
                 "category_has_active_children",
                 "category_kind_mismatch",
@@ -1234,20 +1235,28 @@ fn load_category_tx(tx: &SqlTx<'_>, id: &str) -> Result<Option<Category>, StoreE
 
 pub(crate) fn validate_category_in_tx(tx: &SqlTx<'_>, cat: &Category) -> Result<(), StoreError> {
     if let Some(ref pid) = cat.parent_id {
-        let parent: Option<Category> = tx
-            .query_row(
-                "SELECT id, parent_id, name, kind, color, icon, updated_at, deleted_at
-                 FROM categories WHERE id = ?1",
-                [pid],
-                row_to_category,
-            )
-            .optional()?;
-        let Some(parent) = parent else {
-            return Err(StoreError::Domain(DomainError::new(
+        let parent = load_category_tx(tx, pid)?.ok_or_else(|| {
+            StoreError::Domain(DomainError::new(
                 "foreign_key_missing",
                 format!("Parent category '{pid}' does not exist"),
-            )));
-        };
+            ))
+        })?;
+
+        // Reject cycles of any length (even across soft-deleted tombstones).
+        let mut visited = std::collections::HashSet::new();
+        visited.insert(cat.id.clone());
+        visited.insert(parent.id.clone());
+        let mut cur_parent_id = parent.parent_id.clone();
+        while let Some(next_pid) = cur_parent_id {
+            if !visited.insert(next_pid.clone()) {
+                return Err(StoreError::Domain(DomainError::new(
+                    "category_self_parent",
+                    "Category hierarchy cannot contain a cycle",
+                )));
+            }
+            cur_parent_id = load_category_tx(tx, &next_pid)?.and_then(|c| c.parent_id);
+        }
+
         let active_children: i64 = tx.query_row(
             "SELECT COUNT(*) FROM categories WHERE parent_id = ?1 AND deleted_at IS NULL",
             [&cat.id],
@@ -1330,6 +1339,26 @@ pub(crate) fn validate_category_batch_in_tx(
                 })?;
                 &parent_from_db
             };
+
+            // Reject cycles of any length (even across soft-deleted tombstones).
+            let mut visited = std::collections::HashSet::new();
+            visited.insert(cat.id.clone());
+            visited.insert(parent.id.clone());
+            let mut cur_parent_id = parent.parent_id.clone();
+            while let Some(next_pid) = cur_parent_id {
+                if !visited.insert(next_pid.clone()) {
+                    return Err(StoreError::Domain(DomainError::new(
+                        "category_self_parent",
+                        "Category hierarchy cannot contain a cycle",
+                    )));
+                }
+                cur_parent_id = if let Some(anc) = overlay.get(next_pid.as_str()) {
+                    anc.parent_id.clone()
+                } else {
+                    load_category_tx(tx, &next_pid)?.and_then(|c| c.parent_id)
+                };
+            }
+
             cat.validate_against_parent(parent)?;
 
             let db_children: Vec<Category> = {
@@ -1458,6 +1487,30 @@ pub(crate) fn upsert_categories_coordinated_tx(
             Some(_) => {}
         }
     }
+    // Topologically order children so any parent (including a reparented root that now
+    // sits above a soft-deleted tombstone child) is inserted before its descendants.
+    let child_by_id: std::collections::HashMap<&str, &Category> =
+        children.iter().map(|cat| (cat.id.as_str(), *cat)).collect();
+    let mut depth_cache: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::with_capacity(children.len());
+    for cat in &children {
+        let mut depth = 0usize;
+        let mut cur = cat.parent_id.as_deref();
+        while let Some(pid) = cur {
+            if let Some(&cached) = depth_cache.get(pid) {
+                depth += cached + 1;
+                break;
+            }
+            if let Some(parent_child) = child_by_id.get(pid) {
+                depth += 1;
+                cur = parent_child.parent_id.as_deref();
+            } else {
+                break;
+            }
+        }
+        depth_cache.insert(cat.id.as_str(), depth);
+    }
+    children.sort_by_key(|cat| depth_cache.get(cat.id.as_str()).copied().unwrap_or(0));
     for cat in &children {
         upsert_category_tx(tx, cat)?;
     }

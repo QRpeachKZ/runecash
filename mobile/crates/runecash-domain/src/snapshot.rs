@@ -144,6 +144,25 @@ impl SnapshotV1 {
                     )
                     .with_path(format!("categories[{idx}]({})", cat.id)));
                 };
+                // Reject cycles of any length (even across soft-deleted tombstones).
+                let mut visited: HashSet<&str> = HashSet::new();
+                visited.insert(cat.id.as_str());
+                let mut cur_parent = Some(parent);
+                while let Some(anc) = cur_parent {
+                    if !visited.insert(anc.id.as_str()) {
+                        return Err(DomainError::new(
+                            "category_self_parent",
+                            "Category hierarchy cannot contain a cycle",
+                        )
+                        .with_path(format!("categories[{idx}]({})", cat.id)));
+                    }
+                    cur_parent = anc.parent_id.as_deref().and_then(|next_pid| {
+                        snap_cats
+                            .get(next_pid)
+                            .copied()
+                            .or_else(|| existing_categories.get(next_pid))
+                    });
+                }
                 cat.validate_against_parent(parent)
                     .map_err(|e| e.with_path(format!("categories[{idx}]({})", cat.id)))?;
             }
