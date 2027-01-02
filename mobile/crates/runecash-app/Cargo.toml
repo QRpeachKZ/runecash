@@ -1,0 +1,24 @@
+[package]
+name = "runecash-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "runecash_app"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "runecash-app"
+path = "src/main.rs"
+
+[dependencies]
+rune.workspace = true
+runecash-domain.workspace = true
+runecash-store.workspace = true
+runecash-sync.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
